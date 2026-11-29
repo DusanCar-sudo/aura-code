@@ -78,9 +78,9 @@ export function createRepetitionGuard(opts: RepetitionGuardOptions = {}): Repeti
   }
 
   const maxUnit = opts.maxUnit ?? 600;
-  const minReps = opts.minReps ?? 10;
-  const minRunChars = opts.minRunChars ?? 1200;
-  const scanEvery = opts.scanEvery ?? 400;
+  const minReps = opts.minReps ?? 6;
+  const minRunChars = opts.minRunChars ?? 600;
+  const scanEvery = opts.scanEvery ?? 250;
   // Enough tail to hold a whole qualifying run, and no more.
   const keep = Math.max(maxUnit * (minReps + 2), minRunChars * 2);
 

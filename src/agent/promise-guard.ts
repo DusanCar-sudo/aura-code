@@ -105,6 +105,7 @@ export function looksLikeUnparsedToolCall(text: string): boolean {
     || /^\s*\[TOOL_CALLS?\]/im.test(text)                          // [TOOL_CALLS] […]
     || /<\|python_tag\|>/i.test(text)                             // Llama code-interpreter tag
     || /<\|tool▁calls▁begin\|>/i.test(text)                       // DeepSeek
+    || /^\s*\*\*Tool call:\*\*\s*`[a-z0-9_]+`/im.test(text)       // Markdown-formatted fake tool call
   );
 }
 
