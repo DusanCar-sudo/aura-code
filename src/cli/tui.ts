@@ -1909,16 +1909,27 @@ export function createTuiDisplay(): Display {
     agentThinking() {
       if (scrollMode) return;
       if (thinkingInterval) clearInterval(thinkingInterval);
-      const spinners = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+      const startedAt = Date.now();
+      const rainbow = ['#ff5f87', '#ff875f', '#ffaf00', '#d7ff00', '#00ff87', '#00d7ff', '#5fafff', '#af87ff'];
+      const levels = ['▫', '▪', '▢', '▣', '■'];
       thinkingInterval = setInterval(() => {
         if (scrollMode) { if (thinkingInterval) { clearInterval(thinkingInterval); thinkingInterval = null; } return; }
-        const s = spinners[(thinkingFrame++) % spinners.length];
+        const f = thinkingFrame++;
+        const t = f * 0.28;
+        const bar = Array.from({ length: 6 }, (_, i) => {
+          const wave = (Math.sin(t - i * 0.75) + 1) * 0.5; // 0..1 smooth pulse
+          const glyph = levels[Math.min(levels.length - 1, Math.floor(wave * levels.length))];
+          const colorIdx = Math.floor((t * 1.4 + i * 0.9) % rainbow.length);
+          return chalk.hex(rainbow[colorIdx])(glyph);
+        }).join(' ');
+        const dots = '.'.repeat((Math.floor(f / 4) % 3) + 1).padEnd(3, ' ');
+        const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
         saveCursor();
         cursorCol(1);
         clearEol();
-        rawWrite(TEXT_DIM(`  ${s} thinking`));
+        rawWrite(`  ${bar} ${TEXT_DIM(`thinking${dots} ${elapsedSec}s`)}`);
         restoreCursor();
-      }, 100);
+      }, 70);
     },
 
     stopThinking() {

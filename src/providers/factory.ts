@@ -3,6 +3,8 @@ import type { LLMProvider, ProviderConfig } from './types.js';
 import { AnthropicProvider } from './anthropic.js';
 import { OpenAICompatibleProvider } from './openai-compatible.js';
 import { GoogleProvider } from './google.js';
+import { CodexProvider } from './codex.js';
+import { hasLoginFor, resolveNousLogin } from './login-auth.js';
 import { getApiKey, getEnv } from '../util/env.js';
 import type { ProviderDef } from '../config/project-config.js';
 import { getLiveModels } from './live-models.js';
@@ -348,6 +350,11 @@ function buildFromDescriptor(
     ?? (descriptor.apiKeyEnv ? getApiKey(...(descriptor.apiKeyEnv as [string, ...string[]])) : undefined);
 
   if (descriptor.transport === 'anthropic') return new AnthropicProvider(config);
+  // ChatGPT's session: no API key exists anywhere on this path, so the key
+  // resolution above is irrelevant and the endpoint is fixed.
+  if (descriptor.transport === 'codex') {
+    return new CodexProvider({ ...config, model: wireModel }, descriptor.displayName);
+  }
   if (descriptor.transport === 'google') {
     return new GoogleProvider({ ...config, model: wireModel });
   }
@@ -384,13 +391,20 @@ function buildFromDescriptor(
     ?? descriptor.resolveBaseUrl?.({ ...config, apiKey }, config.model.toLowerCase())
     ?? descriptor.baseUrl;
 
+  // A login-backed family with no key of its own: the session's access token
+  // is fetched (and, for Nous, refreshed under lock) just-in-time per call
+  // rather than here, because tokens expire mid-run.
+  const loginResolver = descriptor.loginAuth === 'nous' && !apiKey
+    ? async () => (await resolveNousLogin())?.token
+    : undefined;
+
   return new OpenAICompatibleProvider({
     ...config,
     model: wireModel,
     baseUrl,
     apiKey,
     ...descriptor.extraConfig,
-  }, descriptor.displayName);
+  }, descriptor.displayName, loginResolver);
 }
 
 export function createProvider(config: ProviderConfig): LLMProvider {
@@ -462,40 +476,48 @@ export function normalizeModelId(model: string): string {
  * NOTE: Anthropic, OpenAI, Google, and OpenRouter entries here are a
  * fallback only — getAllModels() prefers live-fetched lists for these
  * four providers when available (see live-models.ts), since this static
- * list goes stale fast. As of Feb 2026, OpenAI retired gpt-4o, gpt-4.1,
- * gpt-4.1-mini, and o4-mini from the API. The Anthropic list below is
- * also behind the current lineup — Claude Sonnet 5, Claude Opus 4.8, and
- * Claude Fable 5 are the current generation as of this writing and are
- * not listed statically; live fetch is what surfaces them.
+ * list goes stale fast. Still, the fallback is what `--models` shows on a
+ * machine with no key, so it is refreshed against the live catalogues:
+ * `/v1/models` and `/v1beta/models` and `openrouter.ai/api/v1/models`,
+ * all checked 2026-11-28. Retired lines are removed rather than left to
+ * fail — gpt-4o / gpt-4-turbo / gpt-3.5-turbo and the o1/o3-era ids are
+ * gone from the endpoint, and the grok-2 line with them.
  */
 export const KNOWN_MODELS: { id: string; name: string; provider: string; speed: string }[] = [
   // ── Anthropic Claude ─────────────────────────────────────────────────────
-  { id: 'claude-opus-4-5-20251001',   name: 'Claude Opus 4.5',   provider: 'Anthropic', speed: 'Powerful · strongest' },
-  { id: 'claude-sonnet-4-5-20251001', name: 'Claude Sonnet 4.5', provider: 'Anthropic', speed: 'Fast · balanced' },
-  { id: 'claude-haiku-4-5-20251001',  name: 'Claude Haiku 4.5',  provider: 'Anthropic', speed: 'Fastest · cheap' },
-  { id: 'claude-3-5-sonnet-20241022', name: 'Claude 3.5 Sonnet', provider: 'Anthropic', speed: 'Fast · legacy' },
-  { id: 'claude-3-5-haiku-20241022',  name: 'Claude 3.5 Haiku',  provider: 'Anthropic', speed: 'Fastest · legacy' },
-  { id: 'claude-3-opus-20240229',     name: 'Claude 3 Opus',     provider: 'Anthropic', speed: 'Powerful · legacy' },
+  { id: 'claude-opus-5-5',   name: 'Claude Opus 5.5',   provider: 'Anthropic', speed: 'Powerful · flagship' },
+  { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', provider: 'Anthropic', speed: 'Balanced · workhorse' },
+  { id: 'claude-haiku-5-5',  name: 'Claude Haiku 5.5',  provider: 'Anthropic', speed: 'Fastest · cheap' },
+  { id: 'claude-fable-5.2',  name: 'Claude Fable 5.2',  provider: 'Anthropic', speed: 'Powerful · 1M context' },
+  { id: 'claude-opus-5',     name: 'Claude Opus 5',     provider: 'Anthropic', speed: 'Powerful · previous flagship' },
+  { id: 'claude-sonnet-5',   name: 'Claude Sonnet 5',   provider: 'Anthropic', speed: 'Fast · balanced' },
 
   // ── OpenAI (offline fallback — prefer live fetch, see note above) ───────
-  { id: 'gpt-4o',          name: 'GPT-4o',          provider: 'OpenAI', speed: 'Powerful · multimodal' },
-  { id: 'gpt-4o-mini',     name: 'GPT-4o mini',     provider: 'OpenAI', speed: 'Fast · cheap' },
-  { id: 'gpt-4-turbo',     name: 'GPT-4 Turbo',     provider: 'OpenAI', speed: 'Powerful · legacy' },
-  { id: 'gpt-3.5-turbo',   name: 'GPT-3.5 Turbo',   provider: 'OpenAI', speed: 'Fastest · legacy' },
-  { id: 'o1',              name: 'o1',              provider: 'OpenAI', speed: 'Reasoning · flagship' },
-  { id: 'o1-mini',         name: 'o1-mini',         provider: 'OpenAI', speed: 'Reasoning · cheap' },
-  { id: 'o1-preview',      name: 'o1-preview',      provider: 'OpenAI', speed: 'Reasoning · legacy' },
-  { id: 'o3',              name: 'o3',              provider: 'OpenAI', speed: 'Reasoning · new flagship' },
-  { id: 'o3-mini',         name: 'o3-mini',         provider: 'OpenAI', speed: 'Reasoning · fast' },
-  { id: 'o4-mini',         name: 'o4-mini',         provider: 'OpenAI', speed: 'Reasoning · fastest' },
+  { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', provider: 'OpenAI', speed: 'Powerful · flagship' },
+  { id: 'gpt-6.2-sol',   name: 'GPT-6.2 Sol',   provider: 'OpenAI', speed: 'Balanced · 1M context' },
+  { id: 'gpt-6.1-sol',   name: 'GPT-6.1 Sol',   provider: 'OpenAI', speed: 'Fast · balanced' },
+  { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', provider: 'OpenAI', speed: 'Powerful · 1M context' },
+  { id: 'gpt-6-astra',   name: 'GPT-6 Astra',   provider: 'OpenAI', speed: 'Powerful · previous flagship' },
+  { id: 'gpt-6-sol',     name: 'GPT-6 Sol',     provider: 'OpenAI', speed: 'Balanced · fast' },
+  { id: 'gpt-5.6-terra', name: 'GPT-5.6 Terra', provider: 'OpenAI', speed: 'Balanced · value' },
+  { id: 'gpt-5.6-sol',   name: 'GPT-5.6 Sol',   provider: 'OpenAI', speed: 'Powerful · value' },
+  { id: 'gpt-5.5',       name: 'GPT-5.5',       provider: 'OpenAI', speed: 'Fast · cheap' },
+  { id: 'gpt-5.4',       name: 'GPT-5.4',       provider: 'OpenAI', speed: 'Fast · cheap' },
+  { id: 'gpt-5.4-mini',  name: 'GPT-5.4 mini',  provider: 'OpenAI', speed: 'Fastest · cheap' },
+  { id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', provider: 'OpenAI', speed: 'Coding · fast' },
 
   // ── Google Gemini (offline fallback — prefer live fetch, see note above) ─
-  { id: 'gemini-pro-latest',         name: 'Gemini Pro (latest)', provider: 'Google', speed: 'Powerful · long context' },
-  { id: 'gemini-3.6-flash',          name: 'Gemini 3.6 Flash',   provider: 'Google', speed: 'Fast · cheap' },
-  { id: 'gemini-3.5-flash',          name: 'Gemini 3.5 Flash',   provider: 'Google', speed: 'Fast' },
-  { id: 'gemini-3.5-flash-lite',     name: 'Gemini 3.5 Flash Lite', provider: 'Google', speed: 'Fastest · cheap' },
-  { id: 'gemini-3.1-flash-lite',     name: 'Gemini 3.1 Flash Lite', provider: 'Google', speed: 'Fast · cheap' },
-  { id: 'gemini-3-flash-preview',    name: 'Gemini 3 Flash (preview)', provider: 'Google', speed: 'Fast' },
+  { id: 'gemini-pro-latest',     name: 'Gemini Pro (latest)', provider: 'Google', speed: 'Powerful · long context' },
+  { id: 'gemini-4-neon',         name: 'Gemini 4 Neon',       provider: 'Google', speed: 'Powerful · flagship' },
+  { id: 'gemini-4-argon',        name: 'Gemini 4 Argon',      provider: 'Google', speed: 'Balanced · reasoning' },
+  { id: 'gemini-4-carbon',       name: 'Gemini 4 Carbon',     provider: 'Google', speed: 'Balanced · fast' },
+  { id: 'gemini-4-hydrogen',     name: 'Gemini 4 Hydrogen',   provider: 'Google', speed: 'Fast · cheap' },
+  { id: 'gemini-3.8-flash',      name: 'Gemini 3.8 Flash',     provider: 'Google', speed: 'Fast · cheap' },
+  { id: 'gemini-3.7-flash',      name: 'Gemini 3.7 Flash',     provider: 'Google', speed: 'Fast' },
+  { id: 'gemini-3.6-flash',      name: 'Gemini 3.6 Flash',     provider: 'Google', speed: 'Fast' },
+  { id: 'gemini-3.5-flash',      name: 'Gemini 3.5 Flash',     provider: 'Google', speed: 'Fast' },
+  { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite', provider: 'Google', speed: 'Fastest · cheap' },
+  { id: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite', provider: 'Google', speed: 'Fast · cheap' },
   // The 1.5/2.0/2.5 lines are retired for new keys: they are still returned by
   // /models but generateContent answers 404 "no longer available to new users".
 
@@ -550,9 +572,12 @@ export const KNOWN_MODELS: { id: string; name: string; provider: string; speed: 
   { id: 'nvidia/nemotron-3-ultra-550b-a55b',       name: 'Nemotron 3 Ultra 550B (NIM)', provider: 'NVIDIA', speed: 'Powerful · free' },
 
   // ── Xiaomi MiMo ─────────────────────────────────────────────────────────
+  // 2.6-flash is the current Token Plan default — v2-flash started answering
+  // 400 "Not supported model" upstream and was retired from every catalogue.
+  { id: 'mimo-v2.6-pro',   name: 'MiMo V2.6 Pro',   provider: 'Xiaomi MiMo', speed: 'Powerful · flagship' },
+  { id: 'mimo-v2.6-flash', name: 'MiMo V2.6 Flash', provider: 'Xiaomi MiMo', speed: 'Fast · 1T params' },
   { id: 'mimo-v2.5-pro',   name: 'MiMo V2.5 Pro',   provider: 'Xiaomi MiMo', speed: 'Powerful · 1T params' },
   { id: 'mimo-v2.5',       name: 'MiMo V2.5',       provider: 'Xiaomi MiMo', speed: 'Fast · 310B' },
-  { id: 'mimo-v2-flash',   name: 'MiMo V2 Flash',   provider: 'Xiaomi MiMo', speed: 'Fastest · pay-as-you-go (sk-) keys only' },
   { id: 'mimo-v1',         name: 'MiMo V1',         provider: 'Xiaomi MiMo', speed: 'Legacy · pay-as-you-go (sk-) keys only' },
 
   // ── Zhipu (Z.ai GLM) — use zhipu-coding/<id> to route via the Coding Plan ─
@@ -561,10 +586,11 @@ export const KNOWN_MODELS: { id: string; name: string; provider: string; speed: 
   { id: 'glm-5',           name: 'GLM-5',           provider: 'Zhipu', speed: 'Powerful · 744B MoE' },
 
   // ── xAI Grok ────────────────────────────────────────────────────────────
-  { id: 'grok-2',            name: 'Grok 2',            provider: 'xAI', speed: 'Powerful' },
-  { id: 'grok-2-mini',       name: 'Grok 2 mini',       provider: 'xAI', speed: 'Fast · cheap' },
-  { id: 'grok-beta',         name: 'Grok Beta',         provider: 'xAI', speed: 'Fast' },
-  { id: 'grok-vision-beta',  name: 'Grok Vision Beta',  provider: 'xAI', speed: 'Multimodal' },
+  // The grok-2 line (and grok-beta / grok-vision-beta) is gone from the
+  // endpoint; 4.5 → 4.7 are the current generation (checked 2026-11-28).
+  { id: 'grok-4.7',   name: 'Grok 4.7',   provider: 'xAI', speed: 'Powerful · flagship' },
+  { id: 'grok-4.6',   name: 'Grok 4.6',   provider: 'xAI', speed: 'Powerful · fast' },
+  { id: 'grok-4.5',   name: 'Grok 4.5',   provider: 'xAI', speed: 'Balanced · cheap' },
 
   // ── StepFun ──────────────────────────────────────────────────────────────
   { id: 'stepfun/step-2-16k',   name: 'Step-2 16K',      provider: 'StepFun', speed: 'Powerful · flagship' },
@@ -579,6 +605,9 @@ export const KNOWN_MODELS: { id: string; name: string; provider: string; speed: 
   // ── FPT Cloud AI ─────────────────────────────────────────────────────────
   { id: 'fpt/DeepSeek-V4-Flash', name: 'DeepSeek V4 Flash (FPT)', provider: 'FPT Cloud AI', speed: 'Fast · marketplace' },
   { id: 'fpt/GLM-5.2', name: 'GLM-5.2 (FPT)', provider: 'FPT Cloud AI', speed: 'Powerful · marketplace' },
+
+  // ── Cloudflare Workers AI ────────────────────────────────────────────────
+  { id: 'cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast', name: 'Llama 3.3 70B (Cloudflare)', provider: 'Cloudflare Workers AI', speed: 'Fast · Workers AI' },
 
   // ── BytePlus ModelArk ────────────────────────────────────────────────────
   // Ark pins a dated build per id; the GA build is the stable one to default to.
@@ -633,22 +662,36 @@ export const KNOWN_MODELS: { id: string; name: string; provider: string; speed: 
   { id: 'go-anthropic/qwen3.6-plus',       name: 'Qwen3.6 Plus (Go)',       provider: 'OpenCode Go', speed: 'Anthropic API · balanced' },
 
   // ── OpenRouter (offline fallback — prefer live fetch, see note above) ────
-  { id: 'openrouter/anthropic/claude-3.5-sonnet',            name: 'Claude 3.5 Sonnet (OR)',   provider: 'OpenRouter', speed: 'Fast' },
-  { id: 'openrouter/anthropic/claude-3-opus',                name: 'Claude 3 Opus (OR)',       provider: 'OpenRouter', speed: 'Powerful' },
-  { id: 'openrouter/openai/gpt-4o',                           name: 'GPT-4o (OR)',              provider: 'OpenRouter', speed: 'Powerful' },
-  { id: 'openrouter/openai/o1',                               name: 'o1 (OR)',                  provider: 'OpenRouter', speed: 'Reasoning' },
-  { id: 'openrouter/google/gemini-2.0-flash-exp',             name: 'Gemini 2.0 Flash (OR)',    provider: 'OpenRouter', speed: 'Fast' },
-  { id: 'openrouter/meta-llama/llama-3.1-405b-instruct',      name: 'Llama 3.1 405B (OR)',      provider: 'OpenRouter', speed: 'Open · powerful' },
-  { id: 'openrouter/meta-llama/llama-3.1-70b-instruct',       name: 'Llama 3.1 70B (OR)',       provider: 'OpenRouter', speed: 'Open · fast' },
-  { id: 'openrouter/meta-llama/llama-3.1-8b-instruct',        name: 'Llama 3.1 8B (OR)',        provider: 'OpenRouter', speed: 'Open · cheap' },
-  { id: 'openrouter/mistralai/mistral-large-latest',          name: 'Mistral Large (OR)',       provider: 'OpenRouter', speed: 'Powerful' },
-  { id: 'openrouter/mistralai/mixtral-8x7b-instruct',         name: 'Mixtral 8x7B (OR)',        provider: 'OpenRouter', speed: 'Open · fast' },
-  { id: 'openrouter/qwen/qwen-2.5-72b-instruct',              name: 'Qwen 2.5 72B (OR)',        provider: 'OpenRouter', speed: 'Open · strong' },
-  { id: 'openrouter/qwen/qwen-2.5-coder-32b-instruct',        name: 'Qwen 2.5 Coder 32B (OR)',  provider: 'OpenRouter', speed: 'Open · code' },
-  { id: 'openrouter/deepseek/deepseek-chat',                  name: 'DeepSeek V3 (OR)',         provider: 'OpenRouter', speed: 'Open · strong' },
-  { id: 'openrouter/deepseek/deepseek-r1',                    name: 'DeepSeek R1 (OR)',         provider: 'OpenRouter', speed: 'Reasoning · open' },
-  { id: 'openrouter/deepseek/deepseek-v4-pro',                name: 'DeepSeek V4 Pro (OR)',     provider: 'OpenRouter', speed: 'Powerful · open' },
-  { id: 'openrouter/google/gemma-2-27b-it',                   name: 'Gemma 2 27B (OR)',         provider: 'OpenRouter', speed: 'Open · fast' },
+  // Every id below is one openrouter.ai/api/v1/models returned on 2026-11-28;
+  // the previous set (claude-3.5-sonnet, gpt-4o, gemini-2.0-flash-exp,
+  // llama-3.1-405b, mistral-large-latest, deepseek-r1) had all been retired
+  // from that endpoint, so the fallback listed nothing selectable.
+  { id: 'openrouter/anthropic/claude-opus-5.5',   name: 'Claude Opus 5.5 (OR)',   provider: 'OpenRouter', speed: 'Powerful · flagship' },
+  { id: 'openrouter/anthropic/claude-sonnet-5.5', name: 'Claude Sonnet 5.5 (OR)', provider: 'OpenRouter', speed: 'Balanced · workhorse' },
+  { id: 'openrouter/anthropic/claude-haiku-5.5',  name: 'Claude Haiku 5.5 (OR)',  provider: 'OpenRouter', speed: 'Fastest · cheap' },
+  { id: 'openrouter/anthropic/claude-fable-5.2',  name: 'Claude Fable 5.2 (OR)',  provider: 'OpenRouter', speed: 'Powerful · 1M context' },
+  { id: 'openrouter/anthropic/claude-opus-5',     name: 'Claude Opus 5 (OR)',     provider: 'OpenRouter', speed: 'Powerful' },
+  { id: 'openrouter/anthropic/claude-sonnet-5',   name: 'Claude Sonnet 5 (OR)',   provider: 'OpenRouter', speed: 'Fast · balanced' },
+  { id: 'openrouter/openai/gpt-6.2-astra',        name: 'GPT-6.2 Astra (OR)',     provider: 'OpenRouter', speed: 'Powerful · flagship' },
+  { id: 'openrouter/openai/gpt-6.2-sol',          name: 'GPT-6.2 Sol (OR)',       provider: 'OpenRouter', speed: 'Balanced · 1M context' },
+  { id: 'openrouter/openai/gpt-5.6-terra',        name: 'GPT-5.6 Terra (OR)',     provider: 'OpenRouter', speed: 'Balanced · value' },
+  { id: 'openrouter/openai/gpt-5.4',              name: 'GPT-5.4 (OR)',           provider: 'OpenRouter', speed: 'Fast · cheap' },
+  { id: 'openrouter/openai/gpt-5.1-codex',        name: 'GPT-5.1 Codex (OR)',     provider: 'OpenRouter', speed: 'Coding · fast' },
+  { id: 'openrouter/x-ai/grok-4.7',               name: 'Grok 4.7 (OR)',          provider: 'OpenRouter', speed: 'Powerful · flagship' },
+  { id: 'openrouter/x-ai/grok-4.6',               name: 'Grok 4.6 (OR)',          provider: 'OpenRouter', speed: 'Powerful · fast' },
+  { id: 'openrouter/x-ai/grok-4.5',               name: 'Grok 4.5 (OR)',          provider: 'OpenRouter', speed: 'Balanced · cheap' },
+  { id: 'openrouter/google/gemini-3.8-flash',     name: 'Gemini 3.8 Flash (OR)',  provider: 'OpenRouter', speed: 'Fast · cheap' },
+  { id: 'openrouter/google/gemini-4-neon',        name: 'Gemini 4 Neon (OR)',     provider: 'OpenRouter', speed: 'Powerful · flagship' },
+  { id: 'openrouter/google/gemini-4-argon',        name: 'Gemini 4 Argon (OR)',    provider: 'OpenRouter', speed: 'Balanced · reasoning' },
+  { id: 'openrouter/google/gemma-4-31b-it',       name: 'Gemma 4 31B (OR)',       provider: 'OpenRouter', speed: 'Open · fast' },
+  { id: 'openrouter/deepseek/deepseek-v4-pro',    name: 'DeepSeek V4 Pro (OR)',   provider: 'OpenRouter', speed: 'Powerful · open' },
+  { id: 'openrouter/deepseek/deepseek-v4-flash',  name: 'DeepSeek V4 Flash (OR)', provider: 'OpenRouter', speed: 'Fast · open · 1M' },
+  { id: 'openrouter/deepseek/deepseek-chat',      name: 'DeepSeek V3 (OR)',       provider: 'OpenRouter', speed: 'Open · strong' },
+  { id: 'openrouter/meta-llama/llama-4-maverick', name: 'Llama 4 Maverick (OR)',  provider: 'OpenRouter', speed: 'Open · multimodal' },
+  { id: 'openrouter/meta-llama/llama-3.3-70b-instruct', name: 'Llama 3.3 70B (OR)', provider: 'OpenRouter', speed: 'Open · fast' },
+  { id: 'openrouter/qwen/qwen3-coder-next',       name: 'Qwen3 Coder Next (OR)',  provider: 'OpenRouter', speed: 'Open · code' },
+  { id: 'openrouter/qwen/qwen3-coder-flash',      name: 'Qwen3 Coder Flash (OR)', provider: 'OpenRouter', speed: 'Open · fast code' },
+  { id: 'openrouter/mistralai/mistral-large-4-0', name: 'Mistral Large 4.0 (OR)', provider: 'OpenRouter', speed: 'Open · powerful' },
 
   // ── Cerebras (Free Wafer-Scale) ──────────────────────────────────────────
   { id: 'cerebras/llama-3.3-70b',                     name: 'Llama 3.3 70B (Cerebras free)', provider: 'Cerebras', speed: 'Ultra-fast · free' },
@@ -667,6 +710,10 @@ export const KNOWN_MODELS: { id: string; name: string; provider: string; speed: 
   { id: 'nebius/DeepSeek-R1',                      name: 'DeepSeek R1 (Nebius)',   provider: 'Nebius', speed: 'Reasoning · free tier' },
   { id: 'nebius/DeepSeek-R1-Distill-Llama-70B',    name: 'DeepSeek R1 70B (Nebius)', provider: 'Nebius', speed: 'Reasoning · fast' },
   { id: 'nebius/Qwen2.5-Coder-32B-Instruct',       name: 'Qwen 2.5 Coder 32B (Nebius)', provider: 'Nebius', speed: 'Code · 32k' },
+  // ── Meta AI (Llama API) ──────────────────────────────────────────────────
+  { id: 'meta/Llama-4-Maverick-17B-128E-Instruct-FP8', name: 'Llama 4 Maverick (Meta AI)', provider: 'Meta AI', speed: 'Flagship · MoE' },
+  { id: 'meta/Llama-4-Scout-17B-16E-Instruct-FP8',     name: 'Llama 4 Scout (Meta AI)',    provider: 'Meta AI', speed: 'Fast · long context' },
+  { id: 'meta/Llama-3.3-70B-Instruct',                 name: 'Llama 3.3 70B (Meta AI)',    provider: 'Meta AI', speed: 'Fast · 128k' },
 
   // ── Mistral AI ───────────────────────────────────────────────────────────
   { id: 'mistral/codestral-latest',                   name: 'Codestral Latest',     provider: 'Mistral AI', speed: 'Code · fast' },
@@ -840,6 +887,11 @@ export function isModelConfigured(modelId: string): boolean {
   // Check model-specific API key env var
   const envVar = apiKeyEnvVarForModel(modelId);
   if (envVar && hasApiKey(envVar)) return true;
+
+  // A stored OAuth login is a credential too: no env var names it, but the
+  // family can still be called (Codex/ChatGPT, Claude Code's key, Nous Portal).
+  const descriptor = descriptorFor(model);
+  if (descriptor?.loginAuth && hasLoginFor(descriptor.family)) return true;
 
   // Additional aliases / fallbacks
   if (model.startsWith('gemini-') || model.startsWith('gemini/')) {

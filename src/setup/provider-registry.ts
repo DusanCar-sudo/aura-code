@@ -49,8 +49,17 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     envKey: 'ANTHROPIC_API_KEY',
     signupUrl: 'https://console.anthropic.com/settings/keys',
     models: [
-      { id: 'claude-sonnet-4-5-20251001', label: 'Claude Sonnet 4.5', speed: 'Fast', contextWindow: 200_000 },
-      { id: 'claude-opus-4-5-20251001', label: 'Claude Opus 4.5', speed: 'Powerful', contextWindow: 200_000 },
+      // Current lineup. The 4.5 snapshot ids (claude-sonnet-4-5-20251001)
+      // are no longer served — they were left over from the previous
+      // generation. Context windows are the figures OpenRouter publishes for
+      // the same models (checked 2026-11-28); the direct API was not
+      // re-probed because this machine's ANTHROPIC_API_KEY is 401.
+      { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', speed: 'Powerful · flagship', contextWindow: 1_000_000 },
+      { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', speed: 'Fast · workhorse', contextWindow: 1_000_000 },
+      { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5', speed: 'Fastest · cheap', contextWindow: 1_000_000 },
+      { id: 'claude-fable-5.2', label: 'Claude Fable 5.2', speed: 'Powerful · long context', contextWindow: 1_000_000 },
+      { id: 'claude-opus-5', label: 'Claude Opus 5', speed: 'Powerful · previous flagship', contextWindow: 1_000_000 },
+      { id: 'claude-sonnet-5', label: 'Claude Sonnet 5', speed: 'Fast · balanced', contextWindow: 1_000_000 },
     ],
   },
   {
@@ -58,10 +67,17 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     baseUrl: 'https://api.openai.com/v1',
     envKey: 'OPENAI_API_KEY',
     signupUrl: 'https://platform.openai.com/api-keys',
+    // Every id below is one the key's own /v1/models returned on 2026-11-28.
+    // gpt-4o / gpt-4o-mini / o1 are gone from that endpoint and are dropped
+    // rather than offered as models that 404.
     models: [
-      { id: 'gpt-4o', label: 'GPT-4o', speed: 'Fast', contextWindow: 128_000 },
-      { id: 'gpt-4o-mini', label: 'GPT-4o Mini', speed: 'Fast', contextWindow: 128_000 },
-      { id: 'o1', label: 'o1', speed: 'Reasoning', contextWindow: 200_000 },
+      { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', speed: 'Powerful · flagship', contextWindow: 1_050_000 },
+      { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', speed: 'Balanced · 1M context', contextWindow: 1_050_000 },
+      { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra', speed: 'Powerful · 1M context', contextWindow: 1_050_000 },
+      { id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra', speed: 'Balanced · value', contextWindow: 1_050_000 },
+      { id: 'gpt-5.5', label: 'GPT-5.5', speed: 'Fast · cheap', contextWindow: 1_050_000 },
+      { id: 'gpt-5.4', label: 'GPT-5.4', speed: 'Fast · cheap', contextWindow: 400_000 },
+      { id: 'gpt-5.4-mini', label: 'GPT-5.4 Mini', speed: 'Fastest · cheap', contextWindow: 400_000 },
     ],
   },
   {
@@ -71,12 +87,19 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     signupUrl: 'https://aistudio.google.com/apikey',
     // The 2.5 line still appears in Google's /models listing but answers
     // generateContent with 404 "no longer available to new users" — a listing
-    // is not an entitlement. Every id below was confirmed with a live
-    // generateContent call on an AI Studio key.
+    // is not an entitlement. Every id below was re-probed with a live
+    // generateContent call on 2026-11-28 (429 quota and 503 high-demand both
+    // mean the model exists; only 404 would mean it does not).
     models: [
-      { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro (preview)', speed: 'Powerful · reasoning', contextWindow: 1_000_000 },
-      { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', speed: 'Fast', contextWindow: 1_000_000 },
+      { id: 'gemini-4-neon', label: 'Gemini 4 Neon', speed: 'Powerful · flagship', contextWindow: 1_048_576 },
+      { id: 'gemini-4-argon', label: 'Gemini 4 Argon', speed: 'Balanced · reasoning', contextWindow: 1_048_576 },
+      { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', speed: 'Balanced · fast', contextWindow: 1_048_576 },
+      { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', speed: 'Fast · cheap', contextWindow: 1_048_576 },
+      { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', speed: 'Fast · cheap', contextWindow: 1_048_576 },
+      { id: 'gemini-3.7-flash', label: 'Gemini 3.7 Flash', speed: 'Fast', contextWindow: 1_048_576 },
+      { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', speed: 'Fast', contextWindow: 1_048_576 },
       { id: 'gemini-pro-latest', label: 'Gemini Pro (latest)', speed: 'Powerful', contextWindow: 1_000_000 },
+      { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro (preview)', speed: 'Powerful · reasoning', contextWindow: 1_000_000 },
       { id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash', speed: 'Fast', contextWindow: 1_000_000 },
       { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', speed: 'Fastest · cheap', contextWindow: 1_000_000 },
       { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', speed: 'Fast · cheap', contextWindow: 1_000_000 },
@@ -100,6 +123,10 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     baseUrl: 'https://token-plan-sgp.xiaomimimo.com/v1',
     signupUrl: 'https://platform.xiaomimimo.com/#/console/api-keys',
     models: [
+      // 2.6 is the current Token Plan generation; mimo-v2-flash (the old
+      // default) now answers 400 "Not supported model" and is not listed.
+      { id: 'mimo-v2.6-pro', label: 'MiMo V2.6 Pro', speed: 'Powerful · Token Plan', contextWindow: 1_048_576 },
+      { id: 'mimo-v2.6-flash', label: 'MiMo V2.6 Flash', speed: 'Fast · Token Plan', contextWindow: 1_048_576 },
       { id: 'mimo-v2.5-pro', label: 'MiMo V2.5 Pro', speed: 'Powerful · Token Plan', contextWindow: 1_048_576 },
       { id: 'mimo-v2.5', label: 'MiMo V2.5', speed: 'Fast · Token Plan', contextWindow: 1_048_576 },
     ],
@@ -152,7 +179,11 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     envKey: 'XAI_API_KEY',
     signupUrl: 'https://console.x.ai',
     models: [
-      { id: 'grok-2', label: 'Grok 2', speed: 'Powerful', contextWindow: 131_072 },
+      // grok-2 and the grok-beta / grok-vision-beta pair are gone from the
+      // endpoint; 4.5 → 4.7 are the current line (checked 2026-11-28).
+      { id: 'grok-4.7', label: 'Grok 4.7', speed: 'Powerful · flagship', contextWindow: 500_000 },
+      { id: 'grok-4.6', label: 'Grok 4.6', speed: 'Powerful · fast', contextWindow: 500_000 },
+      { id: 'grok-4.5', label: 'Grok 4.5', speed: 'Balanced · cheap', contextWindow: 500_000 },
     ],
   },
   {
@@ -439,6 +470,15 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     envKey: null, // No API key needed
     signupUrl: 'https://ollama.com',
     models: [], // Auto-detect from running Ollama instance
+  },
+  {
+    name: 'Cloudflare Workers AI',
+    baseUrl: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1',
+    envKey: 'CLOUDFLARE_API_TOKEN',
+    signupUrl: 'https://dash.cloudflare.com/?to=/:account/ai/workers-ai',
+    models: [
+      { id: 'cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast', label: 'Llama 3.3 70B (Cloudflare)', speed: 'Fast', contextWindow: 128_000 },
+    ],
   },
   {
     name: 'Custom endpoint',

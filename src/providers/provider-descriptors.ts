@@ -33,8 +33,14 @@ export const ZHIPU_CODING_BASE_URL = 'https://api.z.ai/api/coding/paas/v4';
 /** BytePlus ModelArk — regional; ARK_BASE_URL overrides. */
 export const BYTEPLUS_BASE_URL = 'https://ark.ap-southeast.bytepluses.com/api/v3';
 
-/** Which client class carries the traffic. Four wire formats, thirty vendors. */
-export type TransportClass = 'anthropic' | 'google' | 'vertex' | 'openai-compatible';
+/** Which client class carries the traffic. Five wire formats, thirty vendors. */
+export type TransportClass =
+  | 'anthropic'
+  | 'google'
+  | 'vertex'
+  | 'openai-compatible'
+  /** ChatGPT's Responses API: SSE `POST /responses`, never chat/completions. */
+  | 'codex';
 
 export interface ProviderDescriptor {
   /** Stable family id — what modelProviderFamily() answers. */
@@ -56,6 +62,12 @@ export interface ProviderDescriptor {
   barePrefixes?: string[];
   /** API key env vars in resolution order; [0] is the canonical one. */
   apiKeyEnv?: string[];
+  /**
+   * A local OAuth login (never an API key) may stand in when no key is set:
+   * `anthropic` reads Claude Code's stored key, `codex` uses the ChatGPT
+   * session, `nous` uses the Portal session. See login-auth.ts.
+   */
+  loginAuth?: 'anthropic' | 'codex' | 'nous';
   /** Literal key for local backends that want a placeholder, not a secret. */
   staticApiKey?: string;
   transport: TransportClass;
@@ -109,8 +121,22 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     family: 'anthropic', displayName: 'Anthropic',
     prefixes: [], barePrefixes: ['claude', 'anthropic'],
     apiKeyEnv: ['ANTHROPIC_API_KEY'],
+    // Claude Code's stored key (`~/.claude.json` primaryApiKey) is a real
+    // Anthropic API key, so it substitutes for the env var with no OAuth flow.
+    loginAuth: 'anthropic',
     transport: 'anthropic',
     baseUrl: 'https://api.anthropic.com',
+  },
+  {
+    // ChatGPT subscription, no API key at all: the session the Codex CLI
+    // logged in with. Selects only via codex/ so a bare `gpt-*` keeps routing
+    // to the key-based OpenAI entry below.
+    family: 'codex', displayName: 'Codex (ChatGPT)',
+    prefixes: ['codex/'],
+    loginAuth: 'codex',
+    transport: 'codex',
+    // Fixed endpoint; the transport appends `/responses`.
+    baseUrl: 'https://chatgpt.com/backend-api/codex',
   },
   {
     family: 'vertex', displayName: 'Google Vertex AI',
@@ -143,6 +169,7 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     prefixes: ['nvidia/'], apiKeyEnv: ['NVIDIA_API_KEY'],
     transport: 'openai-compatible',
     baseUrl: 'https://integrate.api.nvidia.com/v1',
+    extraConfig: { frequencyPenalty: 0, presencePenalty: 0 },
   },
   {
     family: 'fpt', displayName: 'FPT Cloud AI',
@@ -150,6 +177,13 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     transport: 'openai-compatible',
     // FPT_BASE_URL is honoured because the marketplace documents a per-account host.
     baseUrl: 'https://mkp-api.fptcloud.com/v1', baseUrlEnv: ['FPT_BASE_URL'],
+  },
+  {
+    family: 'cloudflare', displayName: 'Cloudflare Workers AI',
+    prefixes: ['cloudflare/', 'cf/'], apiKeyEnv: ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_API_KEY'],
+    transport: 'openai-compatible',
+    baseUrl: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1',
+    baseUrlEnv: ['CLOUDFLARE_BASE_URL'],
   },
   {
     family: 'byteplus', displayName: 'BytePlus ModelArk',
@@ -312,6 +346,13 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     baseUrl: 'https://api.studio.nebius.ai/v1', baseUrlEnv: ['NEBIUS_BASE_URL'],
   },
   {
+    family: 'meta', displayName: 'Meta AI (Llama API)',
+    prefixes: ['meta/'],
+    apiKeyEnv: ['LLAMA_API_KEY', 'META_API_KEY'],
+    transport: 'openai-compatible',
+    baseUrl: 'https://api.llama.com/compat/v1', baseUrlEnv: ['LLAMA_BASE_URL'],
+  },
+  {
     family: 'mistral', displayName: 'Mistral AI',
     prefixes: ['mistral/'],
     barePrefixes: ['codestral-', 'mistral-', 'pixtral-', 'open-mistral-'],
@@ -325,6 +366,16 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     apiKeyEnv: ['TOGETHER_API_KEY'],
     transport: 'openai-compatible',
     baseUrl: 'https://api.together.xyz/v1', baseUrlEnv: ['TOGETHER_BASE_URL'],
+  },
+  {
+    family: 'nous', displayName: 'Nous Research',
+    prefixes: ['nous/'],
+    apiKeyEnv: ['NOUS_API_KEY'],
+    // Portal OAuth session (~/.hermes/shared/nous_auth.json) when no key is set.
+    loginAuth: 'nous',
+    transport: 'openai-compatible',
+    baseUrl: 'https://inference-api.nousresearch.com/v1',
+    baseUrlEnv: ['NOUS_BASE_URL'],
   },
   {
     family: 'cohere', displayName: 'Cohere',

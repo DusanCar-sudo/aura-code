@@ -24,11 +24,16 @@ export function defaultXiaomiBaseUrl(apiKey?: string, region: 'sgp' | 'cn' | 'am
   return 'https://token-plan-sgp.xiaomimimo.com/v1';
 }
 
-/** Models that work on Token Plan (tp- keys). */
-export const XIAOMI_TOKEN_PLAN_MODELS = ['mimo-v2.5-pro', 'mimo-v2.5'] as const;
+/** Models that work on Token Plan (tp- keys). Verified live 2026-11-28 — the
+ *  2.6 pair is the current generation (2.6-flash is what `mimo-v2-flash` was
+ *  replaced with when the latter started answering 400 "Not supported model"). */
+export const XIAOMI_TOKEN_PLAN_MODELS = [
+  'mimo-v2.6-pro', 'mimo-v2.6-flash', 'mimo-v2.5-pro', 'mimo-v2.5',
+] as const;
 
-/** Extra models for pay-as-you-go (sk- keys). */
-export const XIAOMI_PAYGO_EXTRA_MODELS = ['mimo-v2-flash', 'mimo-v2-pro', 'mimo-v1'] as const;
+/** Extra models for pay-as-you-go (sk- keys). `mimo-v2-flash` is gone: it
+ *  answers 400 upstream, so listing it only offered a model that cannot run. */
+export const XIAOMI_PAYGO_EXTRA_MODELS = ['mimo-v2-pro', 'mimo-v1'] as const;
 
 export function isTokenPlanBaseUrl(baseUrl: string): boolean {
   return baseUrl.includes('token-plan');

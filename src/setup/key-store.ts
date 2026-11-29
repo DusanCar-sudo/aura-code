@@ -99,21 +99,34 @@ export function currentKey(key: string): string {
   return superseded.get(key) ?? key;
 }
 
+/** Returns an error reason if `value` is obviously malformed for an API key/token slot, else null. */
+export function validateKeyValue(name: string, value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null; // empty clears the slot
+  if (/_(?:API_KEY|API_TOKEN|TOKEN)$/.test(name) && /\s/.test(trimmed)) {
+    return `${name} contains whitespace (looks like pasted text rather than a token)`;
+  }
+  return null;
+}
+
 /**
  * Persist a key to the store AND set it live in this process. Written with 0600
  * perms (secrets). Returns the file path.
  */
 export function saveKey(name: string, value: string): string {
+  const cleaned = value.trim();
+  const err = validateKeyValue(name, cleaned);
+  if (err) throw new Error(err);
   const store = readStore();
-  store[name] = value;
+  store[name] = cleaned;
   const p = keyStorePath();
   fs.mkdirSync(path.dirname(p), { recursive: true });
   const tmp = `${p}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, p);
   try { fs.chmodSync(p, 0o600); } catch { /* best effort */ }
-  if (value) setLive(name, value); // live immediately
-  else process.env[name] = value;
+  if (cleaned) setLive(name, cleaned); // live immediately
+  else process.env[name] = cleaned;
   if (appliedMtime !== null) appliedMtime = storeMtime(); // our own write, already applied
   return p;
 }

@@ -190,7 +190,9 @@ const KNOWN_FLAGS = new Set([
   'propose-harness', 'blueprints', 'moa', 'doctor', 'gazelle', 'web', 'computer', 'sandboxed',
   'allow-plugin-install', 'allow-api-keys', 'no-api-keys',
   // consumed in serve/device/web branches
-  'lan', 'tailscale', 'port', 'open', 'remote', 'includes', 'interactive', 'speak',
+  'lan', 'tailscale', 'port', 'p', 'web', 'remote', 'includes', 'interactive', 'speak',
+  // read straight off process.argv in the branches below, never declared to minimist
+  'offline', 'fix',
 ]);
 
 const argv = minimist(process.argv.slice(2), {
@@ -271,6 +273,13 @@ const cliFallbacks: string[] =
 const gazelleMode = argv.gazelle === true
   || argv.mode === 'gazelle'
   || process.env.AURA_MODE === 'gazelle';
+
+// Doctor: accept both `aura --doctor` and `aura doctor`. The bare word is what
+// people actually type — it is listed next to `setup`, `devices` and `url` in
+// --help, and every one of those is a subcommand. Without this, `aura doctor`
+// fell through to the agent loop with "doctor" as the *task prompt*, so it
+// started a full session (and hung for a minute) instead of scanning anything.
+const doctorMode = argv.doctor === true || argv._[0] === 'doctor';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Help / version
@@ -374,7 +383,7 @@ if (argv.analyze) {
   process.exit(0);
 }
 
-if (argv.doctor === true) {
+if (doctorMode) {
   const cwd = typeof argv.cwd === 'string' ? path.resolve(argv.cwd) : process.cwd();
   const fix = process.argv.includes('--fix');
   const offline = process.argv.includes('--offline');
@@ -555,7 +564,7 @@ if (argv.help) {
 // When run with no args + a TTY or piped input, fall through to the REPL/wizard.
 // Skip this gate when --reset-setup is set (the wizard should fire even if env
 // vars make needsWizard() return false).
-if (argv._.length === 0 && !argv.interactive && !argv.doctor && !gazelleMode && process.stdin.isTTY !== true && !argv['reset-setup']) {
+if (argv._.length === 0 && !argv.interactive && !doctorMode && !gazelleMode && process.stdin.isTTY !== true && !argv['reset-setup']) {
   if (!needsWizard({})) {
     printHelp();
     process.exit(0);
@@ -2305,6 +2314,8 @@ const FAMILY_TO_PROVIDER_ID: Record<string, string | undefined> = {
   byteplus: 'byteplus',
   fpt: 'fpt',
   fptcloud: 'fpt',
+  nebius: 'nebius',
+  meta: 'meta',
   'openai-compatible': 'openai',
 };
 
@@ -3110,8 +3121,8 @@ ${CHROME.bold('  aura')} ${chalk.hex(TEXT_DIM_HEX)("— Aura Code: model-agnosti
 // module (see repl-session-commands.ts) over importing this one.
 if (require.main !== module) {
   // imported, not executed — dispatch nothing
-} else if (argv.doctor === true) {
-  // --doctor runs async above and exits on completion; don't start main().
+} else if (doctorMode) {
+  // doctor runs async above and exits on completion; don't start main().
 } else if (argv._[0] === 'setup') {
   // `aura setup --web` is what the desktop installers launch as their final
   // step: a browser page beats dropping someone who just clicked through an

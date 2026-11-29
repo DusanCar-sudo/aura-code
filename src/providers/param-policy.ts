@@ -91,7 +91,11 @@ export function authErrorHint(
   apiKey?: string,
 ): string | undefined {
   if (!apiKey) return undefined;
-  const wrong = KEY_PREFIXES.find((k) => apiKey.startsWith(k.prefix));
+  const trimmed = apiKey.trim();
+  if (trimmed !== apiKey || /\s/.test(trimmed)) {
+    return 'the stored key contains whitespace (looks like pasted prose rather than an API token) — replace it via :apikey or /provider';
+  }
+  const wrong = KEY_PREFIXES.find((k) => trimmed.startsWith(k.prefix));
   if (!wrong) return undefined;
   // An OpenRouter key is correct on OpenRouter — only flag it elsewhere.
   const isOpenRouter = target.model?.startsWith('openrouter/')

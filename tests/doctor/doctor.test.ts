@@ -4,7 +4,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { execSync } from 'child_process';
 import { runDoctor, formatDoctorReport } from '../../src/doctor/index.js';
-import { checkBuild, checkConfig, checkSource, checkDeps, checkGit, checkHygiene } from '../../src/doctor/checks.js';
+import { checkBuild, checkConfig, checkSource, checkDeps, checkGit, checkHygiene, checkSkills } from '../../src/doctor/checks.js';
 import type { Finding } from '../../src/doctor/types.js';
 
 const REPO_ROOT = path.resolve(__dirname, '../..');
@@ -134,6 +134,17 @@ describe('Aura Doctor — repo-root hygiene', () => {
     const f = has(findings, 'hygiene', 'stray root files');
     expect(f?.message).toContain('1 untracked top-level item');
     expect(f?.message).toContain('surveillance');
+    // git reports the directory as `?? surveillance/` — the message must not
+    // carry the trailing slash through.
+    expect(f?.message).not.toContain('surveillance/');
+  });
+
+  it('does not flag a new file inside a tracked source directory', () => {
+    fs.mkdirSync(path.join(tmp, 'src'));
+    fs.writeFileSync(path.join(tmp, 'src', 'index.ts'), 'export {};\n');
+    execSync('git add src && git -c user.email=t@t -c user.name=t commit -qm src', { cwd: tmp });
+    fs.writeFileSync(path.join(tmp, 'src', 'extra.ts'), 'export {};\n');
+    expect(has(checkHygiene(tmp), 'hygiene', 'repo root')?.severity).toBe('ok');
   });
 
   it('does not flag gitignored top-level entries', () => {
@@ -152,6 +163,91 @@ describe('Aura Doctor — repo-root hygiene', () => {
     } finally {
       fs.rmSync(nonRepo, { recursive: true, force: true });
     }
+  });
+});
+
+// ── Skills check — both skill dirs count, matching the loader ────────────────
+
+describe('Aura Doctor — skills', () => {
+  let tmp: string;
+
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aura-skills-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  function addSkill(rel: string, name: string, withMd = true): void {
+    const dir = path.join(tmp, rel, name);
+    fs.mkdirSync(dir, { recursive: true });
+    if (withMd) fs.writeFileSync(path.join(dir, 'SKILL.md'), '# skill\n');
+  }
+
+  it('warns when neither skill directory exists', () => {
+    const f = has(checkSkills(tmp), 'skills', 'skills directory');
+    expect(f?.severity).toBe('warn');
+    expect(f?.message).toContain('.agents/skills or .claude/skills');
+  });
+
+  it('accepts skills in .claude/skills without warning about .agents/skills', () => {
+    addSkill('.claude/skills', 'gazelle');
+    const findings = checkSkills(tmp);
+    expect(has(findings, 'skills', 'skills directory')).toBeUndefined();
+    expect(has(findings, 'skills', 'skills')?.message).toContain('1 skill(s) loaded');
+  });
+
+  it('accepts skills in .agents/skills', () => {
+    addSkill('.agents/skills', 'gazelle');
+    expect(has(checkSkills(tmp), 'skills', 'skills')?.severity).toBe('ok');
+  });
+
+  it('collapses a dangling symlink farm into one finding', () => {
+    // The real-world case: .claude/skills is a farm of symlinks into an
+    // .agents/skills that does not exist. One warning, not one per link — and
+    // it is named as dangling links, not as broken skill content.
+    fs.mkdirSync(path.join(tmp, '.claude', 'skills'), { recursive: true });
+    for (const n of ['tdd', 'triage', 'wizard']) {
+      fs.symlinkSync(path.join('..', '..', '.agents', 'skills', n), path.join(tmp, '.claude', 'skills', n));
+    }
+    const findings = checkSkills(tmp);
+    const f = has(findings, 'skills', 'dangling skill links');
+    expect(f?.severity).toBe('warn');
+    expect(f?.message).toContain('3 skill link(s)');
+    expect(has(findings, 'skills', 'skills missing SKILL.md')).toBeUndefined();
+    expect(findings.filter(x => x.category === 'skills')).toHaveLength(1);
+  });
+
+  it('separates dangling links from real skills missing SKILL.md', () => {
+    // Real content-less directory: a genuine warning.
+    fs.mkdirSync(path.join(tmp, '.agents', 'skills', 'hollow'), { recursive: true });
+    // Dangling farm: reported under its own name, not as broken content.
+    fs.mkdirSync(path.join(tmp, '.claude', 'skills'), { recursive: true });
+    for (const n of ['tdd', 'triage']) {
+      fs.symlinkSync(path.join('..', '..', '.agents', 'skills', n), path.join(tmp, '.claude', 'skills', n));
+    }
+    const findings = checkSkills(tmp);
+    const real = has(findings, 'skills', 'skills missing SKILL.md');
+    expect(real?.message).toContain('1 skill(s)');
+    expect(real?.message).toContain('hollow');
+    const dangling = has(findings, 'skills', 'dangling skill links');
+    expect(dangling?.message).toContain('2 skill link(s)');
+    expect(dangling?.message).toContain('.claude/skills/tdd');
+  });
+
+  it('counts only readable skills when one dir is broken and one is fine', () => {
+    addSkill('.agents/skills', 'gazelle');
+    fs.mkdirSync(path.join(tmp, '.claude', 'skills'), { recursive: true });
+    fs.symlinkSync(path.join('..', '..', '.agents/skills', 'nope'), path.join(tmp, '.claude', 'skills', 'nope'));
+    const findings = checkSkills(tmp);
+    expect(has(findings, 'skills', 'skills')?.message).toContain('1 skill(s) loaded');
+    expect(has(findings, 'skills', 'dangling skill links')?.message).toContain('.claude/skills/nope');
+  });
+
+  it('warns on an empty skill directory', () => {
+    fs.mkdirSync(path.join(tmp, '.agents', 'skills'), { recursive: true });
+    expect(has(checkSkills(tmp), 'skills', 'skills')?.severity).toBe('warn');
   });
 });
 

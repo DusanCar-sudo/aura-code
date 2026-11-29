@@ -78,6 +78,12 @@ const REGISTRY: RegistryExpectation[] = [
   { prefix: 'fpt/', model: 'fpt/llama-3.1', family: 'fpt',
     keyEnv: 'FPT_API_KEY', baseUrl: 'https://mkp-api.fptcloud.com/v1',
     baseUrlEnv: 'FPT_BASE_URL' },
+  { prefix: 'cloudflare/', model: 'cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast', family: 'cloudflare',
+    keyEnv: 'CLOUDFLARE_API_TOKEN', baseUrl: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1',
+    baseUrlEnv: 'CLOUDFLARE_BASE_URL' },
+  { prefix: 'cf/', model: 'cf/@cf/meta/llama-3.3-70b-instruct-fp8-fast', family: 'cloudflare',
+    keyEnv: 'CLOUDFLARE_API_TOKEN', baseUrl: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1',
+    baseUrlEnv: 'CLOUDFLARE_BASE_URL' },
   { prefix: 'byteplus/', model: 'byteplus/skylark-pro', family: 'byteplus',
     keyEnv: 'ARK_API_KEY', baseUrl: BYTEPLUS_BASE_URL, baseUrlEnv: 'ARK_BASE_URL' },
   { prefix: 'huggingface/', model: 'huggingface/zephyr-7b', family: 'huggingface',
@@ -103,6 +109,9 @@ const REGISTRY: RegistryExpectation[] = [
   { prefix: 'nebius/', model: 'nebius/Meta-Llama-3.3-70B-Instruct',
     family: 'nebius', keyEnv: 'NEBIUS_API_KEY',
     baseUrl: 'https://api.studio.nebius.ai/v1' },
+  { prefix: 'meta/', model: 'meta/Llama-4-Maverick-17B-128E-Instruct-FP8',
+    family: 'meta', keyEnv: 'LLAMA_API_KEY',
+    baseUrl: 'https://api.llama.com/compat/v1' },
   { prefix: 'xai/', model: 'xai/grok-4', family: 'xai',
     keyEnv: 'XAI_API_KEY', baseUrl: 'https://api.x.ai/v1' },
   { prefix: 'xiaomi/', model: 'xiaomi/mimo-v2.5-pro', family: 'xiaomi',
@@ -114,6 +123,14 @@ const REGISTRY: RegistryExpectation[] = [
   { prefix: 'deepseek/', model: 'deepseek/deepseek-chat', family: 'deepseek',
     keyEnv: 'DEEPSEEK_API_KEY', baseUrl: 'https://api.deepseek.com/v1',
     baseUrlEnv: 'DEEPSEEK_BASE_URL' },
+
+  // Login-backed families: no API key env var, but a real endpoint and a real
+  // construction branch (Codex has its own transport class).
+  { prefix: 'codex/', model: 'codex/gpt-6.2-astra', family: 'codex',
+    keyEnv: null, baseUrl: 'https://chatgpt.com/backend-api/codex' },
+  { prefix: 'nous/', model: 'nous/Hermes-4-405B', family: 'nous',
+    keyEnv: 'NOUS_API_KEY', baseUrl: 'https://inference-api.nousresearch.com/v1',
+    baseUrlEnv: 'NOUS_BASE_URL' },
 
   // Zhipu occupies two slots: one family, two endpoints. The general endpoint
   // is the default; zhipu-coding/ routes the Coding Plan. Both must resolve to
@@ -189,7 +206,9 @@ const OVERRIDE_ENVS = Array.from(
 
 /** The configured endpoint, read off the underlying OpenAI SDK client. */
 function baseUrlOf(provider: unknown): string | undefined {
-  return (provider as { client?: { baseURL?: string } }).client?.baseURL;
+  const client = (provider as { client?: { baseURL?: string } }).client?.baseURL;
+  // Codex has no OpenAI client under it — it carries its endpoint itself.
+  return client ?? (provider as { baseUrl?: string }).baseUrl;
 }
 
 describe('provider registry consistency across the five parallel structures', () => {

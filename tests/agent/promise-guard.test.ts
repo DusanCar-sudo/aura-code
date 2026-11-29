@@ -89,6 +89,7 @@ describe('looksLikeUnparsedToolCall — tool call leaked as text', () => {
       '<tool_call>\n{"name": "write_file", "arguments": {"path": "x.ts"}}\n</tool_call>',
       '[TOOL_CALLS] [run_shell(command="ls")]',
       'here goes <|python_tag|>print(1)',
+      '**Tool call:** `list_dir`\n```\n{"path": "."}\n```',
     ]) {
       expect(looksLikeUnparsedToolCall(s), s).toBe(true);
     }

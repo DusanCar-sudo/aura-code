@@ -5,7 +5,7 @@ import type { ProviderDef } from '../config/project-config.js';
 import { PROVIDER_LIST, fetchLiveModels } from '../providers/live-models.js';
 import type { LiveModel } from '../providers/live-models.js';
 import { getApiKey, saveToAgentsEnv } from '../util/env.js';
-import { saveKey } from '../setup/key-store.js';
+import { saveKey, validateKeyValue } from '../setup/key-store.js';
 import type { ProviderEntry } from '../providers/live-models.js';
 import { FG_BRIGHT, WARN, CHROME, OK, TEXT_DIM } from './diamond.js';
 
@@ -337,6 +337,17 @@ const SELECTOR_STATIC_FALLBACK: Record<string, { id: string; name: string }[]> =
     { id: 'huggingface/meta-llama/Llama-3.3-70B-Instruct', name: 'Llama 3.3 70B' },
     { id: 'huggingface/deepseek-ai/DeepSeek-R1', name: 'DeepSeek R1' },
   ],
+  nebius: [
+    { id: 'nebius/meta-llama/Meta-Llama-3.3-70B-Instruct', name: 'Llama 3.3 70B (Nebius)' },
+    { id: 'nebius/meta-llama/Meta-Llama-3.1-405B-Instruct', name: 'Llama 3.1 405B (Nebius)' },
+    { id: 'nebius/deepseek-ai/DeepSeek-R1', name: 'DeepSeek R1 (Nebius)' },
+    { id: 'nebius/Qwen/Qwen2.5-Coder-32B-Instruct', name: 'Qwen 2.5 Coder 32B (Nebius)' },
+  ],
+  meta: [
+    { id: 'meta/Llama-4-Maverick-17B-128E-Instruct-FP8', name: 'Llama 4 Maverick (Meta AI)' },
+    { id: 'meta/Llama-4-Scout-17B-16E-Instruct-FP8', name: 'Llama 4 Scout (Meta AI)' },
+    { id: 'meta/Llama-3.3-70B-Instruct', name: 'Llama 3.3 70B (Meta AI)' },
+  ],
 };
 
 /**
@@ -437,6 +448,8 @@ const ROUTE_PREFIX: Record<string, string> = {
   sambanova: 'sambanova/',
   mistral: 'mistral/',
   together: 'together/',
+  nebius: 'nebius/',
+  meta: 'meta/',
   cohere: 'cohere/',
 };
 
@@ -446,7 +459,7 @@ export function applyRoutePrefix(providerId: string, id: string): string {
   const prefix = ROUTE_PREFIX[providerId];
   if (!prefix || id.startsWith(prefix)) return id;
   // Already carries some other known routing prefix (user typed it fully) — leave alone.
-  if (/^(openrouter|ollama|lmstudio|local|groq|nvidia|gemini|huggingface|deepseek|kimi|qwen|zen|opencode|go-anthropic|zhipu|xiaomi|mimo|xai|minimax|stepfun|fireworks|upstage|arcee|tencent|inception|gmi|kilocode|alibaba|byteplus|fpt|vertex|vertex-google|google-vertex|cerebras|sambanova|mistral|together|cohere)\//.test(id)) return id;
+  if (/^(openrouter|ollama|lmstudio|local|groq|nvidia|gemini|huggingface|deepseek|kimi|qwen|zen|opencode|go-anthropic|zhipu|xiaomi|mimo|xai|minimax|stepfun|fireworks|upstage|arcee|tencent|inception|gmi|kilocode|alibaba|byteplus|fpt|vertex|vertex-google|google-vertex|cerebras|sambanova|mistral|together|nebius|meta|cohere)\//.test(id)) return id;
   return prefix + id;
 }
 
@@ -493,7 +506,9 @@ function baseUrlEnvFor(entry: ProviderEntry): string {
     case 'lmstudio': return 'LMSTUDIO_BASE_URL';
     case 'glm': return 'ZHIPU_BASE_URL';
     default:
-      if (entry.envKey?.endsWith('_API_KEY')) return entry.envKey.replace(/_API_KEY$/, '_BASE_URL');
+      if (entry.envKey?.endsWith('_API_KEY') || entry.envKey?.endsWith('_API_TOKEN')) {
+        return entry.envKey.replace(/_API_(?:KEY|TOKEN)$/, '_BASE_URL');
+      }
       return `${entry.id.toUpperCase().replace(/-/g, '_')}_BASE_URL`;
   }
 }
@@ -564,6 +579,11 @@ async function updateApiKeyFlow(entry: ProviderEntry): Promise<void> {
   const key = await readHiddenLine(CHROME(`  New key (hidden, Enter to cancel): `));
   if (!key) {
     console.log(TEXT_DIM('  Unchanged.\n'));
+    return;
+  }
+  const keyErr = validateKeyValue(entry.envKey, key);
+  if (keyErr) {
+    console.log(WARN(`  ✗ ${keyErr}\n`));
     return;
   }
   saveKey(entry.envKey, key);
@@ -684,6 +704,11 @@ export async function promptAuthKeyUpdate(model: string): Promise<string | undef
   const key = await readHiddenLine(CHROME('  New key (hidden, Enter to cancel): '));
   if (!key) {
     console.log(TEXT_DIM('  Unchanged.\n'));
+    return undefined;
+  }
+  const keyErr = validateKeyValue(envKey, key);
+  if (keyErr) {
+    console.log(WARN(`  ✗ ${keyErr}\n`));
     return undefined;
   }
   saveKey(envKey, key);

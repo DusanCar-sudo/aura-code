@@ -239,6 +239,8 @@ const OPENAI_COMPAT_MODELS: Record<string, { base: string; envKey: string; prefi
   sambanova:      { base: 'https://api.sambanova.ai/v1',    envKey: 'SAMBANOVA_API_KEY', prefix: 'sambanova/' },
   mistral:        { base: 'https://api.mistral.ai/v1',      envKey: 'MISTRAL_API_KEY',   prefix: 'mistral/' },
   together:       { base: 'https://api.together.xyz/v1',    envKey: 'TOGETHER_API_KEY',  prefix: 'together/' },
+  nebius:         { base: 'https://api.studio.nebius.ai/v1', envKey: 'NEBIUS_API_KEY', prefix: 'nebius/' },
+  meta:           { base: 'https://api.llama.com/compat/v1',  envKey: 'LLAMA_API_KEY',  prefix: 'meta/' },
 };
 
 async function fetchOpenAICompatModels(cfg: { base: string; envKey: string; prefix: string; exclude?: RegExp }): Promise<LiveModel[]> {
@@ -418,6 +420,7 @@ export const PROVIDER_LIST: ProviderEntry[] = [
   { id: 'groq',         name: 'Groq',                      desc: 'Very fast inference',                           envKey: 'GROQ_API_KEY',        liveFetch: true },
   { id: 'nvidia',       name: 'NVIDIA NIM',                desc: 'Nemotron models via build.nvidia.com',          envKey: 'NVIDIA_API_KEY',      liveFetch: true },
   { id: 'fpt',          name: 'FPT Cloud AI',              desc: 'Marketplace: DeepSeek, GLM, Qwen, Gemma, GPT-OSS',  envKey: 'FPT_API_KEY',         liveFetch: true },
+  { id: 'cloudflare',   name: 'Cloudflare Workers AI',     desc: 'Workers AI OpenAI-compatible endpoint',             envKey: 'CLOUDFLARE_API_TOKEN', liveFetch: false },
   { id: 'byteplus',     name: 'BytePlus ModelArk',         desc: 'DeepSeek V4 Flash/Pro GA, Seed, Kimi',          envKey: 'ARK_API_KEY',         liveFetch: true },
   { id: 'anthropic',    name: 'Anthropic',                 desc: 'Claude models via API key',                     envKey: 'ANTHROPIC_API_KEY',   liveFetch: true },
   { id: 'openai',       name: 'OpenAI',                    desc: 'GPT models direct API',                         envKey: 'OPENAI_API_KEY',      liveFetch: true },
@@ -442,6 +445,8 @@ export const PROVIDER_LIST: ProviderEntry[] = [
   { id: 'sambanova',    name: 'SambaNova Cloud (Free Tier)', desc: 'Fast inference with full 70B/405B models',         envKey: 'SAMBANOVA_API_KEY',   liveFetch: true },
   { id: 'mistral',      name: 'Mistral AI',                desc: 'Codestral & Mistral models',                    envKey: 'MISTRAL_API_KEY',     liveFetch: true },
   { id: 'together',     name: 'Together AI',               desc: 'Open models and fast inference',                envKey: 'TOGETHER_API_KEY',    liveFetch: true },
+  { id: 'nebius',       name: 'Nebius AI Studio',          desc: 'Open models & fast inference',                  envKey: 'NEBIUS_API_KEY',      liveFetch: true },
+  { id: 'meta',         name: 'Meta AI (Llama API)',       desc: 'Llama 4 Maverick, Scout, Llama 3.3 direct API', envKey: 'LLAMA_API_KEY',       liveFetch: true },
   { id: 'cohere',       name: 'Cohere',                    desc: 'Command R+ models',                             envKey: 'COHERE_API_KEY' },
   { id: 'custom',       name: 'Custom endpoint',           desc: 'Enter URL manually' },
 ];

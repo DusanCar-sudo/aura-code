@@ -69,17 +69,22 @@ describe('getAllModels', () => {
   });
 
   it('does not duplicate built-in models', () => {
-    // Register a custom provider that tries to duplicate a built-in
+    // Register a custom provider that tries to duplicate a built-in. The id has
+    // to be one KNOWN_MODELS still carries — gpt-4o was retired from the list,
+    // which made this pass vacuously by finding no built-in to collide with.
+    const builtIn = getAllModels().find(m => m.provider === 'OpenAI');
+    expect(builtIn, 'expected at least one built-in OpenAI model').toBeTruthy();
+
     registerCustomProviders([{
       name: 'Custom',
       baseUrl: 'https://custom.example.com/v1',
       prefixes: ['custom/'],
-      models: [{ id: 'gpt-4o', name: 'Fake GPT' }],  // same id as built-in
+      models: [{ id: builtIn!.id, name: 'Fake GPT' }],  // same id as built-in
     }]);
     const models = getAllModels();
-    const gpt = models.filter(m => m.id === 'gpt-4o');
-    expect(gpt).toHaveLength(1);
-    expect(gpt[0].provider).toBe('OpenAI');  // original preserved
+    const dupes = models.filter(m => m.id === builtIn!.id);
+    expect(dupes).toHaveLength(1);
+    expect(dupes[0].provider).toBe('OpenAI');  // original preserved
   });
 });
 
@@ -162,10 +167,20 @@ describe('createProvider with custom providers', () => {
   });
 
   it('routes qwen/* to Qwen with DashScope base URL', () => {
-    const provider = createProvider({ model: 'qwen/qwen3-coder-plus', apiKey: 'test-key' });
-    expect(provider.name).toBe('Qwen');
-    expect(provider.model).toBe('qwen3-coder-plus');
-    expect((provider as any).client.baseURL).toBe('https://dashscope-intl.aliyuncs.com/compatible-mode/v1');
+    // DASHSCOPE_BASE_URL overrides the descriptor default, so a developer whose
+    // shell points it elsewhere (a proxy, a regional host) would see this fail
+    // for reasons that have nothing to do with routing. Pin the default.
+    const saved = process.env.DASHSCOPE_BASE_URL;
+    delete process.env.DASHSCOPE_BASE_URL;
+    try {
+      const provider = createProvider({ model: 'qwen/qwen3-coder-plus', apiKey: 'test-key' });
+      expect(provider.name).toBe('Qwen');
+      expect(provider.model).toBe('qwen3-coder-plus');
+      expect((provider as any).client.baseURL).toBe('https://dashscope-intl.aliyuncs.com/compatible-mode/v1');
+    } finally {
+      if (saved === undefined) delete process.env.DASHSCOPE_BASE_URL;
+      else process.env.DASHSCOPE_BASE_URL = saved;
+    }
   });
 
   it('routes minimax/* to MiniMax with MiniMax base URL', () => {

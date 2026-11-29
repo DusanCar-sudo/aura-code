@@ -95,6 +95,11 @@ describe('authErrorHint', () => {
     expect(authErrorHint({ model: 'kimi/kimi-k3' }, 'sk-0123456789abcdef')).toBeUndefined();
     expect(authErrorHint({ model: 'kimi/kimi-k3' }, undefined)).toBeUndefined();
   });
+
+  it('flags keys containing whitespace as pasted prose', () => {
+    expect(authErrorHint({ model: 'openrouter/foo' }, 'and then something pasted'))
+      .toContain('whitespace');
+  });
 });
 
 describe('OpenAICompatibleProvider DashScope thinking toggle', () => {
@@ -138,5 +143,41 @@ describe('OpenAICompatibleProvider DashScope thinking toggle', () => {
     expect(thinking({ model: 'qwen3-max', baseUrl: 'https://api.openai.com/v1' })).toEqual({});
     expect(thinking({ model: 'qwen3-max', baseUrl: 'http://localhost:11434/v1' })).toEqual({});
     expect(thinking({ model: 'qwen3-max' })).toEqual({});
+  });
+});
+
+describe('OpenAICompatibleProvider 400 param healing', () => {
+  it('strips a rejected optional parameter and retries once, remembering it for future turns', async () => {
+    const p = new OpenAICompatibleProvider({ apiKey: 'k', model: 'some/model' }) as unknown as {
+      complete(system: string, history: unknown[], tools: unknown[]): Promise<{ text: string }>;
+      client: { chat: { completions: { create: (body: Record<string, unknown>) => Promise<unknown> } } };
+    };
+    const seenBodies: Record<string, unknown>[] = [];
+    p.client = {
+      chat: {
+        completions: {
+          create: async (body: Record<string, unknown>) => {
+            seenBodies.push({ ...body });
+            if ('presence_penalty' in body) {
+              const err = new Error('Validation: `presence_penalty` is fixed at 0 for this model; received 0.3.') as Error & { status: number };
+              err.status = 400;
+              throw err;
+            }
+            return { choices: [{ message: { content: 'ok', tool_calls: [] }, finish_reason: 'stop' }], usage: {} };
+          },
+        },
+      },
+    };
+    const r1 = await p.complete('sys', [{ role: 'user', content: 'hi' }], []);
+    expect(r1.text).toBe('ok');
+    expect(seenBodies.length).toBe(2);
+    expect('presence_penalty' in seenBodies[0]).toBe(true);
+    expect('presence_penalty' in seenBodies[1]).toBe(false);
+
+    // Next turn omits presence_penalty immediately without hitting 400 again.
+    const r2 = await p.complete('sys', [{ role: 'user', content: 'hi2' }], []);
+    expect(r2.text).toBe('ok');
+    expect(seenBodies.length).toBe(3);
+    expect('presence_penalty' in seenBodies[2]).toBe(false);
   });
 });

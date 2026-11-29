@@ -54,13 +54,34 @@ describe('repetition guard', () => {
   });
 
   it('leaves ordinary prose alone', () => {
-    const prose = [
+    // Real prose: long, varied, and never periodic. This is the case the guard
+    // must never touch — a false positive here cuts off a legitimate answer.
+    const sentences = [
       'The auth module signs tokens with a rotating key.',
       'Sessions persist to disk after every turn so :resume can pick them up.',
       'Compaction fires at 55% of the context window, then again at 70%.',
       'Nothing here repeats verbatim, which is the whole point of this case.',
+      'A provider that answers 400 is retried once, then demoted in the chain.',
+      'The ledger keeps every invoice line so a report can be rebuilt later.',
+      'Tool output is truncated before it reaches the model, not after.',
+    ];
+    let prose = '';
+    for (let i = 0; i < 40; i++) {
+      // Rotate through the sentences so no block ever recurs identically.
+      prose += `${sentences[i % sentences.length]} (${i})\n`;
+    }
+    expect(stream(prose)).toBeNull();
+  });
+
+  it('catches a verbatim block repeated many times', () => {
+    // The flip side: emitting one paragraph over and over IS a collapse, even
+    // though each individual sentence reads like normal prose.
+    const paragraph = [
+      'The auth module signs tokens with a rotating key.',
+      'Sessions persist to disk after every turn so :resume can pick them up.',
+      'Compaction fires at 55% of the context window, then again at 70%.',
     ].join(' ');
-    expect(stream(prose.repeat(8))).toBeNull();
+    expect(stream(`${paragraph} `.repeat(8))).not.toBeNull();
   });
 
   it('leaves a long file full of repetitive but real content alone', () => {

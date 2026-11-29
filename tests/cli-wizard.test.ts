@@ -123,7 +123,9 @@ describe('CLI integration: first-run wizard', () => {
     const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     expect(cfg.provider).toBe('Xiaomi MiMo');
     expect(cfg.apiKeyEnv).toBe('XIAOMI_API_KEY');
-    expect(cfg.defaultModel).toBe('mimo-v2.5-pro');
+    // The wizard takes the first Token Plan model, so this tracks
+    // XIAOMI_TOKEN_PLAN_MODELS[0] — 2.6-pro since the 2026-11-28 live check.
+    expect(cfg.defaultModel).toBe('mimo-v2.6-pro');
     expect(cfg.baseUrl).toBe(stubBaseUrl);
     expect(cfg.createdAt).toBeTruthy();
 
@@ -134,7 +136,7 @@ describe('CLI integration: first-run wizard', () => {
     expect(fs.existsSync(providerPath)).toBe(true);
     const providerCfg = JSON.parse(fs.readFileSync(providerPath, 'utf8'));
     expect(providerCfg.provider).toBe('Xiaomi MiMo');
-    expect(providerCfg.model).toBe('mimo-v2.5-pro');
+    expect(providerCfg.model).toBe('mimo-v2.6-pro');
     expect(providerCfg.baseUrl).toBe(stubBaseUrl);
     expect(providerCfg.apiKey).toBeUndefined(); // secrets never land in this file
 

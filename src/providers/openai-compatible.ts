@@ -14,6 +14,7 @@ export function envMaxTokens(): number | undefined {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
 }
 import { clampEffort, parseEffort } from './effort.js';
+import { sanitizeGoogleParameters } from './google.js';
 import { paramPolicyFor, authErrorHint } from './param-policy.js';
 import { withIdleTimeout, streamIdleMs, isStreamStalled } from './stream-timeout.js';
 import { currentKey } from '../setup/key-store.js';
@@ -36,6 +37,8 @@ export class OpenAICompatibleProvider implements LLMProvider {
   private reasoningEffort?: string;
   /** DashScope hybrid-thinking toggle (qwen3 on compatible-mode); see thinkingFields(). */
   private enableThinking?: boolean;
+  /** Parameters rejected with 400 by this endpoint/model, omitted on retry and future turns. */
+  private strippedParams = new Set<string>();
   /** Overrides the stall budget for the first chunk only; see LOCAL_FIRST_CHUNK_MS. */
   firstChunkMs?: number;
   /** Called once per completed stream with where its time went. */
@@ -47,8 +50,15 @@ export class OpenAICompatibleProvider implements LLMProvider {
   abortSignal?: AbortSignal;
   /** Called once when the first chunk of a stream arrives, with its latency. */
   onFirstChunk?: (ms: number) => void;
+  /**
+   * Async credential source used when the provider was built without a key —
+   * a login-backed family (Nous) whose access token is only valid to fetch at
+   * call time. Called once per request, before any send.
+   */
+  private apiKeyResolver?: () => Promise<string | undefined>;
 
-  constructor(config: ProviderConfig, providerName?: string) {
+  constructor(config: ProviderConfig, providerName?: string, apiKeyResolver?: () => Promise<string | undefined>) {
+    this.apiKeyResolver = apiKeyResolver;
     this.model = config.model;
     // Reasoning models (GLM-5.x, MiMo, DeepSeek-R, o-series) spend tokens on
     // internal reasoning BEFORE emitting visible content. A small cap suffocates
@@ -122,14 +132,81 @@ export class OpenAICompatibleProvider implements LLMProvider {
    * just the model name.
    */
   private thinkingFields(): Record<string, boolean> {
+    if (this.strippedParams.has('enable_thinking')) return {};
     return this.enableThinking === undefined ? {} : { enable_thinking: this.enableThinking };
   }
 
   private penaltyFields(): Record<string, number> {
     return {
-      ...(this.frequencyPenalty ? { frequency_penalty: this.frequencyPenalty } : {}),
-      ...(this.presencePenalty ? { presence_penalty: this.presencePenalty } : {}),
+      ...(this.frequencyPenalty && !this.strippedParams.has('frequency_penalty') ? { frequency_penalty: this.frequencyPenalty } : {}),
+      ...(this.presencePenalty && !this.strippedParams.has('presence_penalty') ? { presence_penalty: this.presencePenalty } : {}),
     };
+  }
+
+  private buildChatParams(
+    messages: OpenAI.ChatCompletionMessageParam[],
+    tools: ToolDefinition[],
+    stream: boolean,
+  ): Record<string, unknown> {
+    return {
+      model: this.model,
+      max_tokens: this.maxTokens,
+      ...(this.strippedParams.has('temperature') ? {} : { temperature: this.temperature }),
+      ...this.penaltyFields(),
+      tools: tools.length > 0 ? tools.map(t => toOpenAITool(t, this.model)) : undefined,
+      messages,
+      ...(stream
+        ? {
+            stream: true,
+            ...(this.strippedParams.has('stream_options') ? {} : { stream_options: { include_usage: true } }),
+          }
+        : {}),
+      // GLM defaults to "max" thinking effort (~85k reasoning tokens per Z.ai's
+      // own benchmarks) before writing any visible content. "high" keeps useful
+      // reasoning for code quality while roughly halving that token burn.
+      ...(this.reasoningEffort && !this.strippedParams.has('reasoning_effort') ? { reasoning_effort: this.reasoningEffort } : {}),
+      ...this.thinkingFields(),
+    };
+  }
+
+  /**
+   * Self-heal HTTP 400 responses that reject an optional parameter (e.g.
+   * `presence_penalty` fixed at 0, unsupported `reasoning_effort`, etc.) by
+   * caching the stripped parameter for this provider instance and retrying once
+   * per rejected field.
+   */
+  private async createWithParamHealing<T>(
+    makeParams: () => Record<string, unknown>,
+    call: (params: Record<string, unknown>) => Promise<T>,
+  ): Promise<T> {
+    const healable = [
+      'presence_penalty',
+      'frequency_penalty',
+      'temperature',
+      'reasoning_effort',
+      'enable_thinking',
+      'stream_options',
+    ] as const;
+    for (let attempt = 0; attempt <= healable.length; attempt++) {
+      const params = makeParams();
+      try {
+        return await this.withAuthHint(call(params));
+      } catch (err) {
+        const status = (err as { status?: number }).status;
+        if (status !== 400 || attempt === healable.length) throw err;
+        const msg = String(
+          (err as { error?: { message?: string }; message?: string }).error?.message
+          ?? (err as { message?: string }).message
+          ?? '',
+        );
+        const rejected = healable.find(
+          (p) => !this.strippedParams.has(p) && Object.prototype.hasOwnProperty.call(params, p) && new RegExp(`\\b${p}\\b`, 'i').test(msg),
+        );
+        if (!rejected) throw err;
+        this.strippedParams.add(rejected);
+      }
+    }
+    throw new Error('Unreachable');
   }
 
   async complete(
@@ -138,20 +215,14 @@ export class OpenAICompatibleProvider implements LLMProvider {
     tools: ToolDefinition[],
   ): Promise<LLMResponse> {
     const messages = toOpenAIMessages(system, history);
-    this.syncKey();
-    const response = await this.withAuthHint(this.client.chat.completions.create({
-      model: this.model,
-      max_tokens: this.maxTokens,
-      temperature: this.temperature,
-      ...this.penaltyFields(),
-      tools: tools.length > 0 ? tools.map(toOpenAITool) : undefined,
-      messages,
-      // GLM defaults to "max" thinking effort (~85k reasoning tokens per Z.ai's
-      // own benchmarks) before writing any visible content. "high" keeps useful
-      // reasoning for code quality while roughly halving that token burn.
-      ...(this.reasoningEffort ? { reasoning_effort: this.reasoningEffort } : {}),
-      ...this.thinkingFields(),
-    } as OpenAI.ChatCompletionCreateParamsNonStreaming, { signal: this.abortSignal }));
+    await this.applyAuth();
+    const response = await this.createWithParamHealing(
+      () => this.buildChatParams(messages, tools, false),
+      (params) => this.client.chat.completions.create(
+        params as unknown as OpenAI.ChatCompletionCreateParamsNonStreaming,
+        { signal: this.abortSignal },
+      ),
+    );
     return fromOpenAIResponse(response);
   }
 
@@ -170,6 +241,23 @@ export class OpenAICompatibleProvider implements LLMProvider {
   }
 
   /**
+   * Resolve a login-backed credential (if this provider has one), then run the
+   * usual keys.json sync. The resolver runs per call, not once at construction:
+   * an OAuth access token expires while a session is open, and the refresh it
+   * triggers must happen before the request that needs the fresh value.
+   */
+  private async applyAuth(): Promise<void> {
+    if (this.apiKeyResolver) {
+      const k = await this.apiKeyResolver();
+      if (k) {
+        this.configuredKey = k;
+        this.client.apiKey = k;
+      }
+    }
+    this.syncKey();
+  }
+
+  /**
    * Append the wrong-slot hint to a 401, when the stored key's prefix gives
    * one. The endpoint's own text — "Invalid Authentication" — cannot tell an
    * operator anything, and the mistake it actually points at (an OpenRouter
@@ -182,7 +270,11 @@ export class OpenAICompatibleProvider implements LLMProvider {
       const status = (e as { status?: number }).status;
       if (status === 401) {
         const hint = authErrorHint({ model: this.model, baseUrl: this.client.baseURL }, this.configuredKey);
-        if (hint) throw new Error(`401 — ${hint}`, { cause: e });
+        if (hint) {
+          const err = new Error(`401 — ${hint}`, { cause: e }) as Error & { status?: number };
+          err.status = 401;
+          throw err;
+        }
       }
       throw e;
     }
@@ -229,20 +321,15 @@ export class OpenAICompatibleProvider implements LLMProvider {
       if (externalAbort.aborted) controller.abort();
       else externalAbort.addEventListener('abort', onExternalAbort, { once: true });
     }
-    this.syncKey();
+    await this.applyAuth();
     const startedAt = Date.now();
-    const rawStream = await this.withAuthHint(this.client.chat.completions.create({
-      model: this.model,
-      max_tokens: this.maxTokens,
-      temperature: this.temperature,
-      ...this.penaltyFields(),
-      tools: tools.length > 0 ? tools.map(toOpenAITool) : undefined,
-      messages,
-      stream: true,
-      stream_options: { include_usage: true },
-      ...(this.reasoningEffort ? { reasoning_effort: this.reasoningEffort } : {}),
-      ...this.thinkingFields(),
-    } as OpenAI.ChatCompletionCreateParamsStreaming, { signal: controller.signal }));
+    const rawStream = await this.createWithParamHealing(
+      () => this.buildChatParams(messages, tools, true),
+      (params) => this.client.chat.completions.create(
+        params as unknown as OpenAI.ChatCompletionCreateParamsStreaming,
+        { signal: controller.signal },
+      ),
+    );
     const stream = withIdleTimeout(rawStream, {
       idleMs: streamIdleMs(),
       firstChunkMs: this.firstChunkMs,
@@ -401,10 +488,15 @@ export class OpenAICompatibleProvider implements LLMProvider {
 
 // -- Conversion helpers ------------------------------------------------------
 
-function toOpenAITool(t: ToolDefinition): OpenAI.ChatCompletionTool {
+export function toOpenAITool(t: ToolDefinition, model = ''): OpenAI.ChatCompletionTool {
+  const isGemini = model.toLowerCase().includes('gemini');
   return {
     type: 'function',
-    function: { name: t.name, description: t.description, parameters: t.parameters },
+    function: {
+      name: t.name,
+      description: t.description,
+      parameters: isGemini ? sanitizeGoogleParameters(t.parameters) : t.parameters,
+    },
   };
 }
 

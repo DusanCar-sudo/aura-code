@@ -34,7 +34,7 @@ export class GoogleProvider implements LLMProvider {
   private modelFor(system: string, tools: ToolDefinition[]) {
     return this.client.getGenerativeModel({
       model: this.model,
-      systemInstruction: system,
+      ...(system.trim().length > 0 ? { systemInstruction: system } : {}),
       tools: tools.length > 0 ? [{ functionDeclarations: tools.map(toGoogleTool) }] : undefined,
       generationConfig: { maxOutputTokens: this.maxTokens },
     }, { timeout: this.timeoutMs });
@@ -101,12 +101,284 @@ export class GoogleProvider implements LLMProvider {
 
 // ── Conversion helpers ──────────────────────────────────────────────────────
 
-function toGoogleTool(t: ToolDefinition): FunctionDeclaration {
+export function toGoogleTool(t: ToolDefinition): FunctionDeclaration {
   return {
     name: t.name,
     description: t.description,
-    parameters: t.parameters as FunctionDeclaration['parameters'],
+    parameters: sanitizeGoogleParameters(t.parameters) as unknown as FunctionDeclaration['parameters'],
   };
+}
+
+/**
+ * Clean JSON Schema down to the strict subset Gemini `v1beta` `Schema` accepts:
+ * - `type` must be a single scalar string (flattens nullable arrays like
+ *   `["string", "null"]` into `"string"` + `"nullable": true`, unwraps
+ *   `anyOf`/`oneOf`/`allOf`).
+ * - `enum` must only contain string values and only on `type: "string"`
+ *   (numeric/boolean enums are documented in `description` and omitted from
+ *   `enum`).
+ * - Drops unsupported keywords (`$schema`, `additionalProperties`, `default`,
+ *   numeric bounds, length bounds, empty `properties: {}`, non-Gemini string
+ *   formats, and `required` keys missing from `properties`).
+ */
+export function sanitizeGoogleParameters(v: unknown): Record<string, unknown> {
+  const sanitized = sanitizeGoogleSchema(v);
+  return { ...sanitized, type: 'object' };
+}
+
+const VALID_SCALAR_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'array', 'object']);
+const SUPPORTED_FORMATS: Record<string, Set<string>> = {
+  string: new Set(['enum', 'date-time']),
+  integer: new Set(['int32', 'int64']),
+  number: new Set(['float', 'double']),
+};
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function normalizeScalarType(
+  rawType: string,
+  state: { nullable: boolean },
+): string | undefined {
+  const lower = rawType.trim().toLowerCase();
+  if (lower === 'null') {
+    state.nullable = true;
+    return undefined;
+  }
+  return VALID_SCALAR_TYPES.has(lower) ? lower : 'string';
+}
+
+function pickTypeFromArray(
+  arr: unknown[],
+  state: { nullable: boolean },
+  notes: string[],
+): string | undefined {
+  const nonNull: string[] = [];
+  for (const entry of arr) {
+    if (typeof entry !== 'string') continue;
+    const norm = normalizeScalarType(entry, state);
+    if (norm && !nonNull.includes(norm)) nonNull.push(norm);
+  }
+  if (nonNull.length > 1) {
+    notes.push(`accepts: ${nonNull.join(' | ')}`);
+    if (nonNull.includes('string')) return 'string';
+  }
+  return nonNull[0];
+}
+
+function inferEnumType(vals: unknown[], state: { nullable: boolean }): string {
+  let sawStr = false;
+  let sawInt = false;
+  let sawFloat = false;
+  let sawBool = false;
+  for (const v of vals) {
+    if (v === null || v === undefined) {
+      state.nullable = true;
+    } else if (typeof v === 'string') {
+      sawStr = true;
+    } else if (typeof v === 'number') {
+      if (Number.isInteger(v)) sawInt = true;
+      else sawFloat = true;
+    } else if (typeof v === 'boolean') {
+      sawBool = true;
+    } else {
+      sawStr = true;
+    }
+  }
+  if (sawStr) return 'string';
+  if (sawFloat) return 'number';
+  if (sawInt) return 'integer';
+  if (sawBool) return 'boolean';
+  return 'string';
+}
+
+function isNullSchema(v: unknown): boolean {
+  return isPlainRecord(v)
+    && typeof v.type === 'string'
+    && v.type.trim().toLowerCase() === 'null';
+}
+
+function mergeAllOf(raw: Record<string, unknown>, allOf: unknown[]): Record<string, unknown> {
+  const target: Record<string, unknown> = { ...raw };
+  delete target.allOf;
+  const mergedProps: Record<string, unknown> = isPlainRecord(target.properties)
+    ? { ...target.properties }
+    : {};
+  const mergedReq: unknown[] = Array.isArray(target.required) ? [...target.required] : [];
+
+  for (const sub of allOf) {
+    if (!isPlainRecord(sub)) continue;
+    if (isPlainRecord(sub.properties)) {
+      Object.assign(mergedProps, sub.properties);
+    }
+    if (Array.isArray(sub.required)) {
+      for (const r of sub.required) {
+        if (!mergedReq.includes(r)) mergedReq.push(r);
+      }
+    }
+    for (const k of ['type', 'description', 'items', 'enum', 'format', 'nullable']) {
+      if (target[k] === undefined && sub[k] !== undefined) {
+        target[k] = sub[k];
+      }
+    }
+  }
+  if (Object.keys(mergedProps).length > 0) target.properties = mergedProps;
+  if (mergedReq.length > 0) target.required = mergedReq;
+  return target;
+}
+
+function sanitizeGoogleItems(itemsVal: unknown): Record<string, unknown> {
+  if (isPlainRecord(itemsVal)) return sanitizeGoogleSchema(itemsVal);
+  if (Array.isArray(itemsVal)) {
+    const firstObj = itemsVal.find(isPlainRecord);
+    return firstObj ? sanitizeGoogleSchema(firstObj) : { type: 'string' };
+  }
+  return { type: 'string' };
+}
+
+export function sanitizeGoogleSchema(v: unknown): Record<string, unknown> {
+  if (!isPlainRecord(v)) return { type: 'object' };
+
+  const obj = Array.isArray(v.allOf) ? mergeAllOf(v, v.allOf) : v;
+  const state = { nullable: obj.nullable === true };
+  const notes: string[] = [];
+  let baseDesc =
+    typeof obj.description === 'string' && obj.description.trim().length > 0
+      ? obj.description.trim()
+      : undefined;
+
+  let resolvedType: string | undefined;
+  let typeWasArray = false;
+  if (typeof obj.type === 'string') {
+    resolvedType = normalizeScalarType(obj.type, state);
+  } else if (Array.isArray(obj.type)) {
+    typeWasArray = true;
+    resolvedType = pickTypeFromArray(obj.type, state, notes);
+  }
+
+  const hasProps = isPlainRecord(obj.properties) && Object.keys(obj.properties).length > 0;
+  if (!resolvedType && !hasProps) {
+    for (const combKey of ['anyOf', 'oneOf'] as const) {
+      const variants = obj[combKey];
+      if (!Array.isArray(variants)) continue;
+      const nonNull: Record<string, unknown>[] = [];
+      for (const variant of variants) {
+        if (isNullSchema(variant)) state.nullable = true;
+        else if (isPlainRecord(variant)) nonNull.push(variant);
+      }
+      if (nonNull.length > 0) {
+        const sanitized = sanitizeGoogleSchema(nonNull[0]);
+        if (state.nullable) sanitized.nullable = true;
+        if (baseDesc && sanitized.description === undefined) {
+          sanitized.description = baseDesc;
+        }
+        return sanitized;
+      }
+    }
+  }
+
+  let synthStringEnum: string[] | undefined;
+  if (obj.const !== undefined) {
+    const c = obj.const;
+    if (typeof c === 'string') {
+      resolvedType ??= 'string';
+      if (resolvedType === 'string') synthStringEnum = [c];
+      else notes.push(`fixed value: ${c}`);
+    } else if (typeof c === 'number') {
+      resolvedType ??= Number.isInteger(c) ? 'integer' : 'number';
+      notes.push(`fixed value: ${c}`);
+    } else if (typeof c === 'boolean') {
+      resolvedType ??= 'boolean';
+      notes.push(`fixed value: ${c}`);
+    }
+  }
+
+  if (!resolvedType) {
+    if (hasProps) resolvedType = 'object';
+    else if (obj.items !== undefined) resolvedType = 'array';
+    else if (Array.isArray(obj.enum)) resolvedType = inferEnumType(obj.enum, state);
+    else if (typeWasArray || state.nullable) resolvedType = 'string';
+  }
+  const finalType = resolvedType ?? 'object';
+
+  const out: Record<string, unknown> = { type: finalType };
+  if (state.nullable) out.nullable = true;
+
+  const propKeys: string[] = [];
+  if (isPlainRecord(obj.properties)) {
+    const entries = Object.entries(obj.properties);
+    if (entries.length > 0) {
+      const cleanedProps: Record<string, unknown> = {};
+      for (const [pk, pv] of entries) {
+        propKeys.push(pk);
+        cleanedProps[pk] = sanitizeGoogleSchema(pv);
+      }
+      out.properties = cleanedProps;
+    }
+  }
+
+  if (propKeys.length > 0 && Array.isArray(obj.required)) {
+    const filteredReq = obj.required.filter(
+      (k): k is string => typeof k === 'string' && propKeys.includes(k),
+    );
+    if (filteredReq.length > 0) out.required = filteredReq;
+  }
+
+  if (obj.items !== undefined) {
+    out.items = sanitizeGoogleItems(obj.items);
+  } else if (finalType === 'array') {
+    out.items = { type: 'string' };
+  }
+
+  if (finalType === 'array') {
+    if (typeof obj.minItems === 'number' && Number.isInteger(obj.minItems) && obj.minItems >= 0) {
+      out.minItems = obj.minItems;
+    }
+    if (typeof obj.maxItems === 'number' && Number.isInteger(obj.maxItems) && obj.maxItems >= 0) {
+      out.maxItems = obj.maxItems;
+    }
+  }
+
+  if (Array.isArray(obj.enum)) {
+    const labels: string[] = [];
+    for (const item of obj.enum) {
+      if (item === null || item === undefined) {
+        out.nullable = true;
+        continue;
+      }
+      if (typeof item !== 'string' && typeof item !== 'number' && typeof item !== 'boolean') continue;
+      const s = String(item);
+      if (!labels.includes(s)) labels.push(s);
+    }
+    if (labels.length > 0) {
+      if (finalType === 'string') out.enum = labels;
+      else notes.push(`allowed values: ${labels.join(', ')}`);
+    }
+  } else if (synthStringEnum) {
+    out.enum = synthStringEnum;
+  }
+
+  if (typeof obj.format === 'string' && obj.format.trim().length > 0) {
+    const f = obj.format.trim();
+    if (SUPPORTED_FORMATS[finalType]?.has(f)) {
+      out.format = f;
+    } else {
+      notes.push(`format: ${f}`);
+    }
+  }
+
+  if (notes.length > 0) {
+    const extra = notes.join('; ');
+    baseDesc = baseDesc
+      ? baseDesc.includes(extra) ? baseDesc : `${baseDesc} (${extra})`
+      : extra;
+  }
+  if (baseDesc !== undefined) {
+    out.description = baseDesc;
+  }
+
+  return out;
 }
 
 interface GoogleContent { role: 'user' | 'model'; parts: Part[] }
@@ -117,7 +389,17 @@ function toGoogleImagePart(dataUri: string): Part | null {
   return { inlineData: { mimeType: match[1]!, data: match[2]! } };
 }
 
-function toGoogleHistory(history: HistoryMessage[]): { contents: GoogleContent[] } {
+function pushMergedContent(contents: GoogleContent[], role: 'user' | 'model', parts: Part[]): void {
+  if (parts.length === 0) return;
+  const last = contents[contents.length - 1];
+  if (last && last.role === role) {
+    last.parts.push(...parts);
+  } else {
+    contents.push({ role, parts: [...parts] });
+  }
+}
+
+export function toGoogleHistory(history: HistoryMessage[]): { contents: GoogleContent[] } {
   const contents: GoogleContent[] = [];
 
   for (const msg of history) {
@@ -125,10 +407,11 @@ function toGoogleHistory(history: HistoryMessage[]): { contents: GoogleContent[]
       const imgParts = (msg.images ?? [])
         .map(toGoogleImagePart)
         .filter((p): p is Part => p !== null);
-      contents.push({
-        role: 'user',
-        parts: [...imgParts, { text: msg.content }],
-      });
+      const parts: Part[] = [...imgParts];
+      if (msg.content.length > 0 || parts.length === 0) {
+        parts.push({ text: msg.content || ' ' });
+      }
+      pushMergedContent(contents, 'user', parts);
     } else if (msg.role === 'assistant') {
       const parts: Part[] = [];
       if ((msg as any).googleParts && (msg as any).googleParts.length > 0) {
@@ -136,17 +419,26 @@ function toGoogleHistory(history: HistoryMessage[]): { contents: GoogleContent[]
       } else {
         if (msg.content) parts.push({ text: msg.content });
         for (const tc of msg.toolCalls ?? []) {
-          parts.push({ functionCall: { name: tc.name, args: tc.input } });
+          const args = isPlainRecord(tc.input) ? tc.input : {};
+          parts.push({
+            functionCall: { name: tc.name, args },
+            thoughtSignature: 'skip_thought_signature_validator',
+          } as unknown as Part);
         }
       }
-      contents.push({ role: 'model', parts });
+      pushMergedContent(contents, 'model', parts);
     } else if (msg.role === 'tool_result') {
-      contents.push({
-        role: 'user',
-        parts: msg.results.map(r => ({
+      const parts: Part[] = [];
+      for (const r of msg.results) {
+        parts.push({
           functionResponse: { name: r.name, response: { result: r.content } },
-        })),
-      });
+        });
+        for (const img of r.images ?? []) {
+          const p = toGoogleImagePart(img);
+          if (p) parts.push(p);
+        }
+      }
+      pushMergedContent(contents, 'user', parts);
     }
   }
 

@@ -1,5 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { getApiKey } from '../util/env.js';
+import { resolveAnthropicLogin } from './login-auth.js';
 import { withIdleTimeout, streamIdleMs, isStreamStalled } from './stream-timeout.js';
 import type {
   LLMProvider, ProviderConfig, ToolDefinition,
@@ -21,7 +22,11 @@ export class AnthropicProvider implements LLMProvider {
     this.maxTokens = config.maxTokens ?? 8192;
     if (providerName) this.name = providerName;
     this.client = new Anthropic({
-      apiKey: config.apiKey ?? getApiKey('ANTHROPIC_API_KEY'),
+      // A stored Claude Code login is the same credential: `primaryApiKey` is a
+      // normal sk-ant-api03-… key, so logging in with the CLI is enough to use
+      // Anthropic here with ANTHROPIC_API_KEY never set. The SDK itself throws
+      // when both are missing, so this fallback is what keeps it constructible.
+      apiKey: config.apiKey ?? getApiKey('ANTHROPIC_API_KEY') ?? resolveAnthropicLogin()?.apiKey,
       ...(config.baseUrl ? { baseURL: config.baseUrl } : {}),
     });
   }
