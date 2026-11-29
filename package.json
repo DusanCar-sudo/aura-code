@@ -1,6 +1,6 @@
 {
   "name": "aura-code",
-  "version": "0.20.8",
+  "version": "0.22.0",
   "description": "Aura Code \u2014 model-agnostic AI coding agent. Praktess framework.",
   "bin": {
     "aura": "dist/cli/index.js",
