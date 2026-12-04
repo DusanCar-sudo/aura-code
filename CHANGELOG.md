@@ -1,3 +1,11 @@
+## [0.23.0] — 2026-12-03
+
+### Added
+
+- **Swarm board in the TUI**: `/swarm board` (and `:swarm board`/`status`/`show`) renders every agent with what it does (its brief) and its status in colour — green running, red stopped, violet waiting, white done — with a matching legend, in Overview and Roster.
+- **Swarm info in Aura's bottom bar**: the latest swarm's per-colour counts and every member's name in its status colour, polled from the persisted swarm record every 2s with zero model calls; chat input stays live while it updates, and it refreshes immediately on any member state change.
+- Swarm roster/board commands from the terminal (`:swarm` list, board, run, add, kill, model switch, post/read/wait, memory + learning track records), Google Code Assist provider, and usage dashboard.
+
 ## [0.20.8] — 2026-11-27
 
 ### Added

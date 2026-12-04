@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -13,8 +13,21 @@ import {
   resolveNousLogin,
   codexAuthFile,
   claudeConfigFile,
+  claudeCredentialsFile,
+  hasClaudeOAuthLogin,
+  peekClaudeOAuthLogin,
+  storedClaudeOAuthToken,
+  resolveClaudeOAuthLogin,
+  metaAuthFile,
+  hasMetaLogin,
+  resolveMetaLogin,
   nousSharedAuthFile,
   hermesAuthFile,
+  googleCredsFile,
+  googleProjectsFile,
+  googleProjectFile,
+  hasGoogleLogin,
+  resolveGoogleLogin,
   CODEX_RESPONSES_BASE_URL,
 } from '../../src/providers/login-auth.js';
 
@@ -114,6 +127,50 @@ describe('resolveAnthropicLogin', () => {
   });
 });
 
+describe('Claude subscription OAuth', () => {
+  it('reports no OAuth login on an empty home and creates no store', () => {
+    expect(hasClaudeOAuthLogin()).toBe(false);
+    expect(peekClaudeOAuthLogin()).toBeUndefined();
+    expect(storedClaudeOAuthToken()).toBeUndefined();
+    expect(fs.readdirSync(home)).toEqual([]);
+  });
+
+  it('reads a fresh OAuth token from ~/.claude/.credentials.json', async () => {
+    write(claudeCredentialsFile(), {
+      claudeAiOauth: {
+        accessToken: 'sk-ant-oat-test',
+        refreshToken: 'sk-ant-ort-test',
+        expiresAt: Date.now() + 60 * 60_000,
+        subscriptionType: 'max',
+      },
+    });
+    expect(hasClaudeOAuthLogin()).toBe(true);
+    expect(hasAnthropicLogin()).toBe(true);
+    expect(hasLoginFor('anthropic')).toBe(true);
+    expect(peekClaudeOAuthLogin()?.accessToken).toBe('sk-ant-oat-test');
+    expect(peekClaudeOAuthLogin()?.subscriptionType).toBe('max');
+    expect((await resolveClaudeOAuthLogin())?.accessToken).toBe('sk-ant-oat-test');
+  });
+
+  it('hides an expired token from peek but keeps it for refresh-before-use', () => {
+    write(claudeCredentialsFile(), {
+      claudeAiOauth: {
+        accessToken: 'sk-ant-oat-expired',
+        refreshToken: 'sk-ant-ort-test',
+        expiresAt: Date.now() - 60_000,
+      },
+    });
+    expect(hasClaudeOAuthLogin()).toBe(true);
+    expect(peekClaudeOAuthLogin()).toBeUndefined();
+    expect(storedClaudeOAuthToken()).toBe('sk-ant-oat-expired');
+  });
+
+  it('treats a token with no expiry as usable', async () => {
+    write(claudeCredentialsFile(), { claudeAiOauth: { accessToken: 'sk-ant-oat-opaque' } });
+    expect((await resolveClaudeOAuthLogin())?.accessToken).toBe('sk-ant-oat-opaque');
+  });
+});
+
 describe('resolveCodexLogin', () => {
   it('uses a still-good access token as-is, without refreshing', async () => {
     write(codexAuthFile(), {
@@ -181,5 +238,77 @@ describe('resolveNousLogin', () => {
   it('returns nothing when no store exists, without creating one', async () => {
     expect(await resolveNousLogin()).toBeUndefined();
     expect(fs.readdirSync(home)).toEqual([]);
+  });
+});
+
+describe('Meta Muse subscription login', () => {
+  it('reports no login on an empty home and creates no store', () => {
+    expect(hasMetaLogin()).toBe(false);
+    expect(hasLoginFor('meta')).toBe(false);
+    expect(fs.readdirSync(home)).toEqual([]);
+  });
+
+  it('uses a fresh minted key as-is, without re-minting', async () => {
+    write(metaAuthFile(), {
+      refresh: 'identity-token',
+      access: 'LLM|minted-key',
+      expires: Date.now() + 12 * 60 * 60_000,
+    });
+    expect(hasMetaLogin()).toBe(true);
+    expect(hasLoginFor('meta')).toBe(true);
+    expect((await resolveMetaLogin())?.accessToken).toBe('LLM|minted-key');
+    // A re-mint would have rewritten expires; it must be untouched.
+    const stored = JSON.parse(fs.readFileSync(metaAuthFile(), 'utf8'));
+    expect(stored.access).toBe('LLM|minted-key');
+  });
+
+  it('returns a key-only store even without an identity token', async () => {
+    write(metaAuthFile(), { access: 'LLM|only-key' });
+    expect((await resolveMetaLogin())?.accessToken).toBe('LLM|only-key');
+  });
+});
+
+describe('Google Code Assist project resolution', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete process.env.GOOGLE_CLOUD_PROJECT;
+    delete process.env.GOOGLE_CODE_ASSIST_PROJECT;
+  });
+
+  function writeCreds(): void {
+    write(googleCredsFile(), {
+      access_token: 'ya29.test',
+      refresh_token: '1//refresh',
+      expiry_date: Date.now() + 60 * 60_000,
+    });
+  }
+
+  it('ignores a Gemini folder-name ("dusan") as a project id', async () => {
+    writeCreds();
+    write(googleProjectsFile(), { projects: { [process.cwd()]: 'dusan' } });
+    // loadCodeAssist answers standard-tier (needs a user project); without one
+    // Aura must resolve no project rather than sending the folder name.
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        allowedTiers: [{ id: 'standard-tier', isDefault: true, userDefinedCloudaicompanionProject: true }],
+      }),
+    })));
+    const login = await resolveGoogleLogin();
+    expect(login?.accessToken).toBe('ya29.test');
+    expect(login?.projectId).toBeUndefined();
+    expect(fs.existsSync(googleProjectFile())).toBe(false);
+  });
+
+  it('uses GOOGLE_CLOUD_PROJECT and caches it in Aura\u2019s own store', async () => {
+    writeCreds();
+    process.env.GOOGLE_CLOUD_PROJECT = 'my-gcp-project-123';
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ cloudaicompanionProject: 'my-gcp-project-123' }),
+    })));
+    const login = await resolveGoogleLogin();
+    expect(login?.projectId).toBe('my-gcp-project-123');
+    expect(JSON.parse(fs.readFileSync(googleProjectFile(), 'utf8')).projectId).toBe('my-gcp-project-123');
   });
 });

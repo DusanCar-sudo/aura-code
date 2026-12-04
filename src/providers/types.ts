@@ -125,4 +125,6 @@ export interface ProviderConfig {
    * default in place (DeepSeek thinks at "high" unless told otherwise).
    */
   reasoningEffort?: string;
+  /** User explicitly chose subscription login over a saved API key (claude-oauth/). */
+  forceOAuth?: boolean;
 }

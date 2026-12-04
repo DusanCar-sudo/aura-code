@@ -180,4 +180,63 @@ describe('OpenAICompatibleProvider 400 param healing', () => {
     expect(seenBodies.length).toBe(3);
     expect('presence_penalty' in seenBodies[2]).toBe(false);
   });
+
+  it('strips image_url parts on 404 "No endpoints found that support image input" and remembers for future turns', async () => {
+    const p = new OpenAICompatibleProvider({ apiKey: 'k', model: 'kilocode/kilo-auto/free' }) as unknown as {
+      complete(system: string, history: unknown[], tools: unknown[]): Promise<{ text: string }>;
+      client: { chat: { completions: { create: (body: Record<string, unknown>) => Promise<unknown> } } };
+    };
+    const seenBodies: Record<string, unknown>[] = [];
+    p.client = {
+      chat: {
+        completions: {
+          create: async (body: Record<string, unknown>) => {
+            seenBodies.push(body);
+            const raw = JSON.stringify(body.messages);
+            if (raw.includes('"image_url"')) {
+              const err = new Error('404 No endpoints found that support image input') as Error & { status: number };
+              err.status = 404;
+              throw err;
+            }
+            return { choices: [{ message: { content: 'ok', tool_calls: [] }, finish_reason: 'stop' }], usage: {} };
+          },
+        },
+      },
+    };
+    const imgHistory = [
+      { role: 'tool_result', results: [{ id: 'c1', name: 'computer', content: 'screen', images: ['data:image/png;base64,AAA='] }] },
+    ];
+    const r1 = await p.complete('sys', imgHistory, []);
+    expect(r1.text).toBe('ok');
+    expect(seenBodies.length).toBe(2);
+    expect(JSON.stringify(seenBodies[0].messages)).toContain('"image_url"');
+    expect(JSON.stringify(seenBodies[1].messages)).not.toContain('"image_url"');
+    expect(JSON.stringify(seenBodies[1].messages)).toContain('[image omitted: endpoint does not support image input]');
+
+    // Next turn with another image strips image_url immediately without hitting 404 again.
+    const r2 = await p.complete('sys', [{ role: 'user', content: 'look', images: ['data:image/png;base64,BBB='] }], []);
+    expect(r2.text).toBe('ok');
+    expect(seenBodies.length).toBe(3);
+    expect(JSON.stringify(seenBodies[2].messages)).not.toContain('"image_url"');
+  });
+
+  it('does not swallow unrelated 404 errors', async () => {
+    const p = new OpenAICompatibleProvider({ apiKey: 'k', model: 'some/model' }) as unknown as {
+      complete(system: string, history: unknown[], tools: unknown[]): Promise<{ text: string }>;
+      client: { chat: { completions: { create: (body: Record<string, unknown>) => Promise<unknown> } } };
+    };
+    p.client = {
+      chat: {
+        completions: {
+          create: async () => {
+            const err = new Error('404 Model not found') as Error & { status: number };
+            err.status = 404;
+            throw err;
+          },
+        },
+      },
+    };
+    await expect(p.complete('sys', [{ role: 'user', content: 'hi', images: ['data:image/png;base64,AAA='] }], []))
+      .rejects.toThrow('404 Model not found');
+  });
 });

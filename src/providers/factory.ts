@@ -4,7 +4,8 @@ import { AnthropicProvider } from './anthropic.js';
 import { OpenAICompatibleProvider } from './openai-compatible.js';
 import { GoogleProvider } from './google.js';
 import { CodexProvider } from './codex.js';
-import { hasLoginFor, resolveNousLogin } from './login-auth.js';
+import { GoogleCodeAssistProvider } from './google-code-assist.js';
+import { hasLoginFor, resolveNousLogin, resolveMetaLogin } from './login-auth.js';
 import { getApiKey, getEnv } from '../util/env.js';
 import type { ProviderDef } from '../config/project-config.js';
 import { getLiveModels } from './live-models.js';
@@ -349,13 +350,21 @@ function buildFromDescriptor(
     ?? descriptor.staticApiKey
     ?? (descriptor.apiKeyEnv ? getApiKey(...(descriptor.apiKeyEnv as [string, ...string[]])) : undefined);
 
-  if (descriptor.transport === 'anthropic') return new AnthropicProvider(config);
+  if (descriptor.transport === 'anthropic') {
+    // claude-oauth/ means the user picked Sign in over any saved API key.
+    const forceOAuth = config.model.toLowerCase().startsWith('claude-oauth/');
+    return new AnthropicProvider({ ...config, model: wireModel, ...(forceOAuth ? { forceOAuth: true } : {}) });
+  }
   // ChatGPT's session: no API key exists anywhere on this path, so the key
   // resolution above is irrelevant and the endpoint is fixed.
   if (descriptor.transport === 'codex') {
     return new CodexProvider({ ...config, model: wireModel }, descriptor.displayName);
   }
   if (descriptor.transport === 'google') {
+    const forceOAuth = /^(?:google-oauth|gemini-oauth)\//.test(config.model);
+    if (forceOAuth || (!apiKey && hasLoginFor('google'))) {
+      return new GoogleCodeAssistProvider({ ...config, model: wireModel });
+    }
     return new GoogleProvider({ ...config, model: wireModel });
   }
 
@@ -394,9 +403,11 @@ function buildFromDescriptor(
   // A login-backed family with no key of its own: the session's access token
   // is fetched (and, for Nous, refreshed under lock) just-in-time per call
   // rather than here, because tokens expire mid-run.
-  const loginResolver = descriptor.loginAuth === 'nous' && !apiKey
+  const loginResolver = !apiKey && descriptor.loginAuth === 'nous'
     ? async () => (await resolveNousLogin())?.token
-    : undefined;
+    : !apiKey && descriptor.loginAuth === 'meta'
+      ? async () => (await resolveMetaLogin())?.accessToken
+      : undefined;
 
   return new OpenAICompatibleProvider({
     ...config,
@@ -686,6 +697,11 @@ export const KNOWN_MODELS: { id: string; name: string; provider: string; speed: 
   { id: 'openrouter/google/gemma-4-31b-it',       name: 'Gemma 4 31B (OR)',       provider: 'OpenRouter', speed: 'Open · fast' },
   { id: 'openrouter/deepseek/deepseek-v4-pro',    name: 'DeepSeek V4 Pro (OR)',   provider: 'OpenRouter', speed: 'Powerful · open' },
   { id: 'openrouter/deepseek/deepseek-v4-flash',  name: 'DeepSeek V4 Flash (OR)', provider: 'OpenRouter', speed: 'Fast · open · 1M' },
+  // -- NexRouter (OpenAI-compatible aggregator) --
+  { id: 'nexrouter/claude-fable-5-2', name: 'Claude Fable 5.2 (NR)', provider: 'NexRouter', speed: 'Powerful · 1M context' },
+  { id: 'nexrouter/claude-fable-5-1', name: 'Claude Fable 5.1 (NR)', provider: 'NexRouter', speed: 'Powerful · flagship' },
+  { id: 'nexrouter/claude-fable-5',   name: 'Claude Fable 5 (NR)',   provider: 'NexRouter', speed: 'Powerful · flagship' },
+
   { id: 'openrouter/deepseek/deepseek-chat',      name: 'DeepSeek V3 (OR)',       provider: 'OpenRouter', speed: 'Open · strong' },
   { id: 'openrouter/meta-llama/llama-4-maverick', name: 'Llama 4 Maverick (OR)',  provider: 'OpenRouter', speed: 'Open · multimodal' },
   { id: 'openrouter/meta-llama/llama-3.3-70b-instruct', name: 'Llama 3.3 70B (OR)', provider: 'OpenRouter', speed: 'Open · fast' },

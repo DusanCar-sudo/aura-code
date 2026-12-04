@@ -7,6 +7,10 @@
  * keys to navigate, Enter to execute, Esc to cancel.
  */
 import { TEXT, TEXT_DIM, RUBY_ACCENT, CHROME } from './diamond.js';
+import { loadAllPlugins } from '../plugins/loader.js';
+import { loadProjectSkills, type ProjectSkill } from '../plugins/project-skills.js';
+import type { LoadedPlugin } from '../plugins/types.js';
+import type { WorkflowState } from '../workflows/types.js';
 
 const RUBY = RUBY_ACCENT;
 const HIGHLIGHT = CHROME;
@@ -27,6 +31,11 @@ export interface PaletteCommand {
  * menu. It had thirty-nine of the sixty-six commands `:help` advertises, which
  * meant twenty-seven were reachable only by typing them from memory on either
  * surface. Adding a command to /help means adding it here.
+ *
+ * Sync rule: built-ins still require the dual edit (help-data.ts HELP_TEXT +
+ * this list). Project items (plugins, project skills, workflows) are NOT
+ * added here — buildHelpCommands() below appends them at runtime from the
+ * Aura project root, so they never need a static entry.
  */
 export const PALETTE_COMMANDS: PaletteCommand[] = [
   // Modes
@@ -45,12 +54,14 @@ export const PALETTE_COMMANDS: PaletteCommand[] = [
   // Model
   { id: '/model', label: 'Switch model', description: 'Interactive model selector', category: 'Model / API' },
   { id: '/provider', label: 'Provider selector', description: 'Pick provider, then model', category: 'Model / API' },
+  { id: '/login', label: 'OAuth login', description: 'Sign in with Google, ChatGPT, Claude, or Meta (no API key)', category: 'Model / API' },
   { id: '/apikey', label: 'Set API key', description: 'Set API key for session', category: 'Model / API' },
   { id: '/effort', label: 'Reasoning effort', description: 'Show or set the effort rung for this model', category: 'Model / API' },
   { id: '/skills', label: 'List skills', description: 'Skills the agent can route to', category: 'Model / API' },
   // Workflows
   { id: '/workflows', label: 'List workflows', description: 'All saved workflows', category: 'Workflows' },
   { id: '/workflow', label: 'Create workflow', description: 'Multi-step workflow', category: 'Workflows' },
+  { id: '/goal', label: 'Goal', description: 'Show / set / clear the project goal', category: 'Workflows' },
   { id: '/machina', label: 'Machina task', description: 'Self-verification + auto-retry', category: 'Workflows' },
   { id: '/council', label: 'Council', description: 'Parallel read-only specialists', category: 'Workflows' },
   { id: '/q add', label: 'Queue task', description: 'Enqueue a task', category: 'Workflows' },
@@ -59,6 +70,9 @@ export const PALETTE_COMMANDS: PaletteCommand[] = [
   { id: '/ecclesia', label: 'Ecclesia', description: '5 independent research agents, then a synthesis verdict', category: 'Workflows' },
   { id: '/nerds', label: 'Nerds', description: 'One writer at a time, readers in parallel', category: 'Workflows' },
   { id: '/marathon', label: 'Marathon', description: 'Flag a long haul (24h, lapses on its own)', category: 'Workflows' },
+  { id: '/swarm', label: 'Swarm', description: 'Type /swarm <task> — coordinator plans a roster and runs it on a shared board', category: 'Workflows' },
+  { id: '/swarm board', label: 'Swarm board', description: 'Render the board: columns, tiles, swarm rosters', category: 'Workflows' },
+  { id: '/swarm run', label: 'Swarm run', description: 'Run a task’s agent roster concurrently', category: 'Workflows' },
   { id: '/plans', label: 'Execution plans', description: 'Plans this project has run', category: 'Workflows' },
   { id: '/stop', label: 'Stop the task', description: 'Abort whatever is running (alias: /cancel)', category: 'Workflows' },
   // Design
@@ -115,6 +129,81 @@ export const PALETTE_COMMANDS: PaletteCommand[] = [
   { id: '/clear', label: 'Reset usage stats', description: 'Zero the counters — history untouched (alias: /reset)', category: 'Stats' },
 ];
 
+/** Sources buildHelpCommands can draw project items from. Any field left
+ *  undefined is loaded from its real source; tests inject explicit lists
+ *  (including empty ones) to stay hermetic. */
+export interface HelpCommandSources {
+  plugins?: LoadedPlugin[];
+  projectSkills?: ProjectSkill[];
+  workflows?: Array<WorkflowState | { name: string; description?: string }>;
+}
+
+function workflowName(w: NonNullable<HelpCommandSources['workflows']>[number]): { name: string; description?: string } {
+  if ('definition' in w) return { name: w.definition.name, description: w.definition.description };
+  return w;
+}
+
+/**
+ * Built-ins plus everything invocable from this project, as one palette list.
+ *
+ * Order is the dedupe rule: PALETTE_COMMANDS first, project items appended,
+ * first id wins — so a project skill named `help` never shadows `/help`.
+ * Plugin ids use the qualified `/plugin:name` form findInvocable accepts
+ * (a bare name would collide across plugins); project skills use `/name`.
+ * Workflows are global (`listWorkflows()` takes no root), so they arrive
+ * only via sources/workflows or buildHelpCommandsAsync — the sync builder
+ * deliberately does not invent a per-project workflow store.
+ *
+ * Never throws: every loader here is already tolerant, and the whole build
+ * is guarded so a broken plugin/skill can only cost its own entry. An empty
+ * or missing projectRoot yields built-ins only.
+ */
+export function buildHelpCommands(projectRoot?: string, sources: HelpCommandSources = {}): PaletteCommand[] {
+  const out: PaletteCommand[] = [];
+  const seen = new Set<string>();
+  const push = (cmd: PaletteCommand): void => {
+    if (!cmd.id || seen.has(cmd.id)) return;
+    seen.add(cmd.id);
+    out.push(cmd);
+  };
+  for (const cmd of PALETTE_COMMANDS) push(cmd);
+  try {
+    const plugins = sources.plugins ?? loadAllPlugins();
+    for (const p of plugins) {
+      const category = `Project:${p.name}`;
+      for (const c of p.commands) push({ id: `/${p.name}:${c.name}`, label: c.name, description: c.description ?? `${p.name} command`, category });
+      for (const s of p.skills) push({ id: `/${p.name}:${s.name}`, label: s.name, description: s.description ?? `${p.name} skill`, category });
+      for (const a of p.agents) push({ id: `/${p.name}:${a.name}`, label: a.name, description: a.description ?? `${p.name} agent`, category });
+    }
+  } catch { /* plugins are an enhancement — built-ins already listed */ }
+  if (projectRoot) {
+    try {
+      const skills = sources.projectSkills ?? loadProjectSkills(projectRoot);
+      for (const s of skills) push({ id: `/${s.name}`, label: s.name, description: s.description, category: 'Project' });
+    } catch { /* same tolerance as loadProjectSkills itself */ }
+  }
+  try {
+    for (const w of sources.workflows ?? []) {
+      const { name, description } = workflowName(w);
+      if (!name) continue;
+      push({ id: `/workflow ${name}`, label: name, description: description ?? 'Saved workflow', category: 'Workflows' });
+    }
+  } catch { /* workflows are optional decoration on the list */ }
+  return out;
+}
+
+/** buildHelpCommands plus the persisted workflows from listWorkflows(). */
+export async function buildHelpCommandsAsync(projectRoot?: string, sources: HelpCommandSources = {}): Promise<PaletteCommand[]> {
+  let workflows = sources.workflows;
+  if (!workflows) {
+    try {
+      const { listWorkflows } = await import('../workflows/engine.js');
+      workflows = await listWorkflows();
+    } catch { workflows = []; }
+  }
+  return buildHelpCommands(projectRoot, { ...sources, workflows });
+}
+
 /**
  * Fuzzy-match a query against a command's label + id.
  * Returns a score (lower = better match), or -1 for no match.
@@ -146,10 +235,10 @@ export function fuzzyMatch(query: string, text: string): number {
 /**
  * Filter and sort commands by fuzzy match score.
  */
-export function filterCommands(query: string): PaletteCommand[] {
-  if (!query) return PALETTE_COMMANDS;
+export function filterCommands(query: string, commands: PaletteCommand[] = PALETTE_COMMANDS): PaletteCommand[] {
+  if (!query) return commands;
 
-  const scored = PALETTE_COMMANDS.map(cmd => {
+  const scored = commands.map(cmd => {
     const score = fuzzyMatch(query, cmd.label + ' ' + cmd.id);
     return { cmd, score };
   }).filter(s => s.score >= 0);
@@ -207,12 +296,12 @@ export function renderPalette(
  * merely mentions it. Empty once the line has a space — arguments are the
  * user's now.
  */
-export function slashSuggestions(buffer: string): PaletteCommand[] {
+export function slashSuggestions(buffer: string, commands: PaletteCommand[] = PALETTE_COMMANDS): PaletteCommand[] {
   if (!buffer.startsWith('/') || /\s/.test(buffer)) return [];
   const q = buffer.slice(1).toLowerCase();
   const seen = new Set<string>();
   const base: PaletteCommand[] = [];
-  for (const cmd of PALETTE_COMMANDS) {
+  for (const cmd of commands) {
     const name = cmd.id.split(' ')[0]!;
     if (seen.has(name)) continue;
     seen.add(name);

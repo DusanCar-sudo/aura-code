@@ -1,0 +1,437 @@
+/* Impeccable theme: warm editorial poster. Tokens from
+ * design-systems/impeccable. Cream paper is a documented tint
+ * derived from the surface token. No gradients, no blur, no glow. */
+
+:root {
+  --primary: #CC8800;
+  --secondary: #C55221;
+  --success: #16A34A;
+  --warning: #D97706;
+  --danger: #DC2626;
+  --surface: #FFFFFF;
+  --text: #111827;
+  --paper: #FAF5EA;
+  --muted: #4B5563;
+  --line: #111827;
+  --display: "Chakra Petch", "Arial Narrow", system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--text);
+  font-family: var(--display);
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+/* Masthead: burnt-orange band, cream display type. */
+
+header {
+  background: var(--secondary);
+  color: #FFF8EC;
+  border-bottom: 4px solid var(--line);
+  padding: 24px;
+}
+
+header .kicker {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  margin: 0 0 8px;
+}
+
+header h1 {
+  margin: 0;
+  font-size: 2rem;
+  font-weight: 700;
+  line-height: 1.1;
+}
+
+header p.sub {
+  margin: 8px 0 0;
+  font-size: 1rem;
+  font-weight: 500;
+}
+
+header .bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 16px;
+  flex-wrap: wrap;
+  max-width: 1400px;
+  margin: 0 auto;
+}
+
+main {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 24px;
+  padding: 24px;
+  max-width: 1400px;
+  margin: 0 auto;
+}
+
+footer {
+  padding: 0 24px 32px;
+  max-width: 1400px;
+  margin: 0 auto;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+/* Cards: white surface, hard poster border and offset. */
+
+.card {
+  background: var(--surface);
+  border: 2px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 4px 4px 0 var(--line);
+  padding: 16px;
+  border-top: 8px solid var(--primary);
+}
+
+.card h2 {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+.card .tagline {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.card .base {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  color: var(--muted);
+  word-break: break-all;
+  margin: 8px 0 0;
+}
+
+.links { margin: 12px 0 0; font-size: 0.875rem; }
+.links a {
+  color: var(--secondary);
+  font-weight: 600;
+  margin-right: 12px;
+  text-underline-offset: 2px;
+}
+.links a:hover { color: var(--text); }
+
+/* Capability tags: square mono labels, never pills. */
+
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
+.chip {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 4px 8px;
+  color: var(--muted);
+  background: var(--surface);
+}
+.chip.yes { color: var(--text); border: 2px solid var(--success); padding: 3px 7px; }
+.chip.no { opacity: 0.65; }
+
+/* Forms and buttons: flat, bordered, explicit states. */
+
+form.fields { margin: 16px 0 0; display: grid; gap: 12px; }
+
+label {
+  display: grid;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+input {
+  background: var(--surface);
+  border: 2px solid var(--line);
+  border-radius: 4px;
+  color: var(--text);
+  font-family: var(--display);
+  font-size: 1rem;
+  padding: 8px 12px;
+  width: 100%;
+}
+
+input::placeholder { color: #9CA3AF; }
+
+.row { display: flex; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
+
+button {
+  background: var(--text);
+  border: 2px solid var(--line);
+  border-radius: 4px;
+  color: var(--surface);
+  font-family: var(--display);
+  font-weight: 700;
+  font-size: 1rem;
+  padding: 8px 16px;
+  cursor: pointer;
+}
+
+button:hover { background: var(--secondary); border-color: var(--secondary); }
+button:active { transform: translateY(1px); }
+button:disabled { opacity: 0.45; cursor: default; }
+
+button.secondary {
+  background: var(--surface);
+  color: var(--text);
+  border: 2px solid var(--line);
+}
+button.secondary:hover { background: var(--primary); border-color: var(--primary); color: var(--text); }
+
+header button {
+  background: var(--text);
+  border-color: var(--text);
+  color: #FFF8EC;
+  font-size: 1.25rem;
+  padding: 12px 24px;
+}
+header button:hover { background: var(--text); border-color: #FFF8EC; }
+
+:focus-visible {
+  outline: 3px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.saved { font-size: 0.875rem; color: var(--muted); }
+
+/* Results: dark text plus a solid color block, so status
+ * never depends on tinted text that fails contrast. */
+
+.status { font-weight: 700; margin: 16px 0 4px; font-size: 1.25rem; }
+.status::before {
+  content: "";
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-right: 8px;
+  background: var(--muted);
+}
+.status.good::before { background: var(--success); }
+.status.bad::before { background: var(--danger); }
+
+.result h3 {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+  border-bottom: 2px solid var(--line);
+  padding-bottom: 4px;
+  margin: 16px 0 8px;
+}
+
+.result ul { margin: 8px 0; padding-left: 20px; font-size: 1rem; }
+.result .error { color: var(--danger); font-weight: 600; }
+.result .note { color: var(--text); border-left: 4px solid var(--warning); padding-left: 8px; }
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.875rem;
+  margin-top: 8px;
+}
+
+th, td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; }
+th {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  background: var(--paper);
+}
+
+details { margin-top: 12px; font-size: 1rem; }
+summary { cursor: pointer; color: var(--secondary); font-weight: 600; }
+
+pre {
+  background: var(--text);
+  color: #F9FAFB;
+  border-radius: 4px;
+  padding: 12px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  max-height: 260px;
+}
+
+code { font-family: var(--mono); font-size: 0.875em; }
+
+/* Dark mode: same tokens, warm dark paper. No gradients, no glow. */
+
+[data-theme="dark"] {
+  --paper: #161210;
+  --surface: #201913;
+  --text: #FAF5EA;
+  --muted: #B7AE9C;
+  --line: #FAF5EA;
+}
+
+[data-theme="dark"] .card { box-shadow: 4px 4px 0 #000000; }
+
+[data-theme="dark"] .links a { color: var(--primary); }
+[data-theme="dark"] .links a:hover { color: var(--text); }
+
+[data-theme="dark"] summary { color: var(--primary); }
+
+[data-theme="dark"] button {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--paper);
+}
+
+[data-theme="dark"] button:hover {
+  background: var(--secondary);
+  border-color: var(--secondary);
+  color: #FFF8EC;
+}
+
+[data-theme="dark"] button.secondary {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--text);
+}
+
+[data-theme="dark"] button.secondary:hover {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--paper);
+}
+
+[data-theme="dark"] header button {
+  background: var(--paper);
+  border-color: var(--paper);
+  color: #FFF8EC;
+}
+
+[data-theme="dark"] header button:hover {
+  background: var(--paper);
+  border-color: #FFF8EC;
+}
+
+[data-theme="dark"] input { background: var(--paper); }
+[data-theme="dark"] input::placeholder { color: #7A7364; }
+
+[data-theme="dark"] th { background: var(--paper); }
+
+[data-theme="dark"] pre {
+  background: #0C0A08;
+  border: 1px solid var(--line);
+}
+
+[data-theme="dark"] .result .note { color: var(--text); }
+[data-theme="dark"] .result .error { color: #FF8A8A; }
+
+header .actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+
+header .combo {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+header select {
+  background: var(--text);
+  border: 2px solid var(--text);
+  border-radius: 4px;
+  color: #FFF8EC;
+  font-family: var(--display);
+  font-weight: 700;
+  font-size: 1rem;
+  padding: 8px 12px;
+  cursor: pointer;
+}
+
+[data-theme="dark"] header select {
+  background: var(--paper);
+  border-color: var(--paper);
+}
+
+[data-theme="dark"] header select:hover { border-color: #FFF8EC; }
+
+/* Aura combo: brand tokens from the Aura marketing site. */
+
+[data-theme="aura"] {
+  --paper: #070907;
+  --surface: #141a14;
+  --text: #f2ebc9;
+  --muted: #b9baa2;
+  --line: rgba(236, 229, 196, .22);
+  --primary: #F8B91E;
+  --secondary: #e7cf85;
+  --display: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --mono: "Geist Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+
+[data-theme="aura"] header { background: #0c100c; border-bottom: 4px solid #F8B91E; }
+[data-theme="aura"] header .kicker { color: #e7cf85; }
+
+[data-theme="aura"] header select {
+  background: #F8B91E;
+  border-color: #F8B91E;
+  color: #10150f;
+}
+
+[data-theme="aura"] .card { border-top: 8px solid #e7cf85; box-shadow: 4px 4px 0 #000000; }
+[data-theme="aura"] .chip.yes { border-color: #3CC45E; }
+[data-theme="aura"] .links a { color: #e7cf85; }
+[data-theme="aura"] .links a:hover { color: var(--text); }
+[data-theme="aura"] summary { color: #e7cf85; }
+
+[data-theme="aura"] button {
+  background: #F8B91E;
+  border-color: #F8B91E;
+  color: #10150f;
+}
+
+[data-theme="aura"] button:hover {
+  background: #e7cf85;
+  border-color: #e7cf85;
+  color: #10150f;
+}
+
+[data-theme="aura"] button.secondary {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--text);
+}
+
+[data-theme="aura"] button.secondary:hover {
+  background: #F8B91E;
+  border-color: #F8B91E;
+  color: #10150f;
+}
+
+[data-theme="aura"] input { background: #0a0e0a; }
+[data-theme="aura"] input::placeholder { color: #8b8e7a; }
+[data-theme="aura"] th { background: #1a211a; }
+
+[data-theme="aura"] pre {
+  background: #0a0e0a;
+  color: #f2ebc9;
+  border: 1px solid var(--line);
+}
+
+[data-theme="aura"] .status.good::before { background: #3CC45E; }
+[data-theme="aura"] .status.bad::before { background: #F0584F; }
+[data-theme="aura"] .result .error { color: #F0584F; }
+[data-theme="aura"] .result .note { border-left-color: #F8B91E; }

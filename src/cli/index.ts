@@ -53,7 +53,7 @@ process.on('unhandledRejection', (reason) => {
 });
 import { createResilientProvider } from '../providers/resilient-factory.js';
 import { envMaxTokens } from '../providers/openai-compatible.js';
-import { loadProjectContext, loadGraphSummary } from '../agent/context.js';
+import { loadProjectContext, loadGraphSummary, resolveAuraRoot } from '../agent/context.js';
 import { generateDashboard, generateGlobalDashboard, openDashboard } from '../viz/index.js';
 import { extractGraph } from '../perception/graphify.js';
 import { runAgentLoop, costFor } from '../agent/loop.js';
@@ -72,7 +72,9 @@ import { DEFAULT_ARCHIMEDES_CONFIG } from '../archimedes/types.js';
 import { PermissionSystem, setSharedReadline, getSharedReadline, setConfirmHandler, confirm } from '../safety/permissions.js';
 import { inSandbox, sandboxPreflight, sandboxBanner, reexecSandboxed } from '../safety/sandbox.js';
 import { createTerminalDisplay } from './display.js';
-import { initTui, startInput, stopInput, setCallbacks, setChatId, writeOutput, createTuiDisplay, destroyTui, setPanelContent, setStatusLine, askConfirm, enterAltScreen, setBannerBuilder, inputActive, enterFullscreenPrompt, exitFullscreenPrompt, createAbortController, clearAbortController, isAltScreen, repaintScreen } from './tui.js';
+import { initTui, startInput, stopInput, setCallbacks, setChatId, setProjectRoot, setHelpCommands, writeOutput, createTuiDisplay, destroyTui, setPanelContent, setStatusLine, askConfirm, enterAltScreen, setBannerBuilder, inputActive, enterFullscreenPrompt, exitFullscreenPrompt, createAbortController, clearAbortController, isAltScreen, repaintScreen } from './tui.js';
+import { startSwarmFooter } from './swarm-footer.js';
+import { buildHelpCommandsAsync } from './command-palette.js';
 import { startServer } from '../server/index.js';
 import { runSidecar } from '../protocol/stdio.js';
 import { runDevices } from './devices-command.js';
@@ -133,6 +135,7 @@ import { isAuthError } from '../util/errors.js';
 import { ContextHealthTracker } from './context-health.js';
 import { setLadder, setMaxContextTokens, compactionThreshold } from '../agent/context-policy.js';
 import { getContextWindow } from '../providers/factory.js';
+import { loginWithGoogle, loginWithCodex, loginWithClaude, loginWithMeta, hasGoogleLogin, hasCodexLogin, hasClaudeOAuthLogin, hasMetaLogin } from '../providers/login-auth.js';
 import { runTuner, type TunerIO } from './context-tuner.js';
 import { runDoctor, formatDoctorReport } from '../doctor/index.js';
 import { HELP_TEXT } from './help-data.js';
@@ -280,6 +283,7 @@ const gazelleMode = argv.gazelle === true
 // fell through to the agent loop with "doctor" as the *task prompt*, so it
 // started a full session (and hung for a minute) instead of scanning anything.
 const doctorMode = argv.doctor === true || argv._[0] === 'doctor';
+const loginMode = argv._[0] === 'login';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Help / version
@@ -381,6 +385,46 @@ if (argv.analyze) {
     console.log(chalk.hex(TEXT_DIM_HEX)(`  ${report.summary}\n`));
   }
   process.exit(0);
+}
+
+if (loginMode) {
+  const target = String(argv._[1] ?? '').trim().toLowerCase();
+  (async () => {
+    if (!target || target === 'status') {
+      console.log(CHROME('\n  Aura OAuth Login\n'));
+      console.log(`  Google:  ${hasGoogleLogin() ? OK('signed in (~/.gemini/oauth_creds.json)') : WARN('not signed in')}`);
+      console.log(`  ChatGPT: ${hasCodexLogin() ? OK('signed in (~/.codex/auth.json)') : WARN('not signed in')}`);
+      console.log(`  Claude:  ${hasClaudeOAuthLogin() ? OK('signed in (~/.claude/.credentials.json)') : WARN('not signed in')}`);
+      console.log(`  Meta:    ${hasMetaLogin() ? OK('signed in (~/.aura/meta-auth.json)') : WARN('not signed in')}`);
+      console.log(chalk.hex(TEXT_DIM_HEX)('\n  Usage: aura login google | aura login chatgpt | aura login claude | aura login meta\n'));
+      process.exit(0);
+    }
+    if (target === 'google' || target === 'gemini') {
+      const res = await loginWithGoogle((msg) => console.log(CHROME(`\n  ${msg}\n`)));
+      console.log(OK(`  ✓ Signed in to Google${res.projectId ? ` (project: ${res.projectId})` : ''}. You can now use gemini-* models without an API key.\n`));
+      process.exit(0);
+    }
+    if (target === 'chatgpt' || target === 'codex' || target === 'openai') {
+      const res = await loginWithCodex((msg) => console.log(CHROME(`\n  ${msg}\n`)));
+      console.log(OK(`  ✓ Signed in to ChatGPT${res.accountId ? ` (account: ${res.accountId})` : ''}. You can now use codex/* models without an API key.\n`));
+      process.exit(0);
+    }
+    if (target === 'claude' || target === 'anthropic') {
+      await loginWithClaude((msg) => console.log(CHROME(`\n  ${msg}\n`)));
+      console.log(OK(`  ✓ Signed in to Claude. You can now use claude-* models without an API key.\n`));
+      process.exit(0);
+    }
+    if (target === 'meta' || target === 'muse') {
+      await loginWithMeta((msg) => console.log(CHROME(`\n  ${msg}\n`)));
+      console.log(OK(`  ✓ Signed in to Meta. You can now use meta-oauth/* Muse models without an API key.\n`));
+      process.exit(0);
+    }
+    console.error(ERR(`  Unknown login target "${target}". Use: aura login google | aura login chatgpt | aura login claude | aura login meta`));
+    process.exit(1);
+  })().catch((e) => {
+    console.error(ERR(`  Login failed: ${e instanceof Error ? e.message : String(e)}`));
+    process.exit(1);
+  });
 }
 
 if (doctorMode) {
@@ -1536,9 +1580,20 @@ async function main() {
   // "Build · <model> · <mode>" line under its own input box.
   setStatusLine([provider.name, runtimeConfig.model, permissionLevel].filter(Boolean).join(' · '));
 
+  // Help list from the Aura root: built-ins + this project's plugins, skills
+  // and workflows, for Ctrl+P / F1 / `?` / slash suggestions. The async build
+  // adds persisted workflows; on any failure the sync list from
+  // setProjectRoot stands.
+  const auraRoot = resolveAuraRoot(ctx.root);
+  setProjectRoot(auraRoot);
+  try { setHelpCommands(await buildHelpCommandsAsync(auraRoot)); } catch { /* keep sync list */ }
+
   initTui();
   if (activeChatId) setChatId(activeChatId);
   startInput();
+  // Bottom bar: latest swarm's members in status colours, refreshed by
+  // polling the persisted record — chat above it stays fully usable.
+  startSwarmFooter(projectRoot);
   // Route permission confirmations through the TUI's own raw-mode-safe
   // prompt instead of a plain readline.Interface, which forces stdin out
   // of raw mode and fights the TUI's own input handler (see tui.ts).
@@ -2293,6 +2348,7 @@ const FAMILY_TO_PROVIDER_ID: Record<string, string | undefined> = {
   anthropic: 'anthropic',
   google: 'gemini',
   openrouter: 'openrouter',
+  nexrouter: 'nexrouter',
   opencode: 'opencode-zen',
   ollama: 'ollama',
   groq: 'groq',
@@ -2521,6 +2577,44 @@ async function handleReplCommand(input: string, c: ReplCtx): Promise<ReplCommand
       }
     } finally {
       if (wasInputActive) { exitFullscreenPrompt(); startInput(); }
+    }
+    return { handled: true };
+  }
+
+  if (input === ':login' || input === '/login'
+      || input.startsWith(':login ') || input.startsWith('/login ')) {
+    const target = input.replace(/^[:/]login\s*/, '').trim().toLowerCase();
+    if (!target || target === 'status') {
+      console.log(CHROME('\n  Aura OAuth Login'));
+      console.log(`  Google:  ${hasGoogleLogin() ? OK('signed in (~/.gemini/oauth_creds.json)') : WARN('not signed in')}`);
+      console.log(`  ChatGPT: ${hasCodexLogin() ? OK('signed in (~/.codex/auth.json)') : WARN('not signed in')}`);
+      console.log(`  Claude:  ${hasClaudeOAuthLogin() ? OK('signed in (~/.claude/.credentials.json)') : WARN('not signed in')}`);
+      console.log(`  Meta:    ${hasMetaLogin() ? OK('signed in (~/.aura/meta-auth.json)') : WARN('not signed in')}`);
+      console.log(chalk.hex(TEXT_DIM_HEX)('  Run /login google, /login chatgpt, /login claude, or /login meta\n'));
+      return { handled: true };
+    }
+    const wasInputActive = inputActive;
+    if (wasInputActive) stopInput();
+    try {
+      if (target === 'google' || target === 'gemini') {
+        const res = await loginWithGoogle((msg) => console.log(CHROME(`\n  ${msg}\n`)));
+        console.log(OK(`  ✓ Signed in to Google${res.projectId ? ` (project: ${res.projectId})` : ''}.`));
+      } else if (target === 'chatgpt' || target === 'codex' || target === 'openai') {
+        const res = await loginWithCodex((msg) => console.log(CHROME(`\n  ${msg}\n`)));
+        console.log(OK(`  ✓ Signed in to ChatGPT${res.accountId ? ` (account: ${res.accountId})` : ''}.`));
+      } else if (target === 'claude' || target === 'anthropic') {
+        await loginWithClaude((msg) => console.log(CHROME(`\n  ${msg}\n`)));
+        console.log(OK(`  ✓ Signed in to Claude.`));
+      } else if (target === 'meta' || target === 'muse') {
+        await loginWithMeta((msg) => console.log(CHROME(`\n  ${msg}\n`)));
+        console.log(OK(`  ✓ Signed in to Meta.`));
+      } else {
+        console.log(ERR(`  ✗ Unknown login provider "${target}". Use /login google, /login chatgpt, /login claude, or /login meta.`));
+      }
+    } catch (e) {
+      console.log(ERR(`  ✗ Login failed: ${e instanceof Error ? e.message : String(e)}`));
+    } finally {
+      if (wasInputActive) startInput();
     }
     return { handled: true };
   }
@@ -3101,6 +3195,7 @@ ${CHROME.bold('  aura')} ${chalk.hex(TEXT_DIM_HEX)("— Aura Code: model-agnosti
     GOOGLE_API_KEY       Gemini models
     XAI_API_KEY          Grok models
     OPENROUTER_API_KEY   OpenRouter (access to all models)
+    NEXROUTER_API_KEY    NexRouter (pay-per-use aggregator)
     XIAOMI_API_KEY       Xiaomi MiMo
     ZHIPU_API_KEY        Zhipu GLM (Z.ai) — glm-* general endpoint, zhipu-coding/<model> Coding Plan
     ZHIPU_BASE_URL       Override Zhipu endpoint (default https://api.z.ai/api/paas/v4)
@@ -3121,8 +3216,8 @@ ${CHROME.bold('  aura')} ${chalk.hex(TEXT_DIM_HEX)("— Aura Code: model-agnosti
 // module (see repl-session-commands.ts) over importing this one.
 if (require.main !== module) {
   // imported, not executed — dispatch nothing
-} else if (doctorMode) {
-  // doctor runs async above and exits on completion; don't start main().
+} else if (loginMode || doctorMode) {
+  // login/doctor runs async above and exits on completion; don't start main().
 } else if (argv._[0] === 'setup') {
   // `aura setup --web` is what the desktop installers launch as their final
   // step: a browser page beats dropping someone who just clicked through an

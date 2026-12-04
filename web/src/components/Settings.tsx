@@ -87,6 +87,7 @@ const DEFAULT_PROVIDERS: ProviderEntry[] = [
   { id: 'p_sambanova', name: 'SambaNova Cloud (Free Tier)', envKey: 'SAMBANOVA_API_KEY', signupUrl: 'https://cloud.sambanova.ai', role: 'mesh', endpoint: 'https://api.sambanova.ai/v1', model: 'sambanova/Meta-Llama-3.3-70B-Instruct', key: '', ping: 'no key', pingOk: false },
   { id: 'p_opencode', name: 'OpenCode Zen (Free & Fast)', envKey: 'OPENCODE_API_KEY', signupUrl: 'https://opencode.ai', role: 'mesh', endpoint: 'https://opencode.ai/zen/v1', model: 'opencode/big-pickle', key: '', ping: 'no key', pingOk: false },
   { id: 'p_opencode_go', name: 'OpenCode Go (Anthropic API)', envKey: 'OPENCODE_GO_API_KEY', signupUrl: 'https://opencode.ai', role: 'mesh', endpoint: 'https://opencode.ai/go/v1', model: 'go-anthropic/claude-sonnet-5', key: '', ping: 'no key', pingOk: false },
+  { id: 'p_nexrouter', name: 'NexRouter', envKey: 'NEXROUTER_API_KEY', signupUrl: 'https://nexrouter.ai', role: 'mesh', endpoint: 'https://api.nexrouter.ai/v1', model: 'nexrouter/claude-fable-5-2', key: '', ping: 'no key', pingOk: false },
   { id: 'p_openrouter', name: 'OpenRouter', envKey: 'OPENROUTER_API_KEY', signupUrl: 'https://openrouter.ai/keys', role: 'mesh', endpoint: 'https://openrouter.ai/api/v1', model: 'openrouter/deepseek/deepseek-v4-pro', key: '', ping: 'no key', pingOk: false },
   { id: 'p_groq', name: 'Groq (Ultra-Fast Free Tier)', envKey: 'GROQ_API_KEY', signupUrl: 'https://console.groq.com/keys', role: 'mesh', endpoint: 'https://api.groq.com/openai/v1', model: 'groq/llama-3.3-70b-versatile', key: '', ping: 'no key', pingOk: false },
   { id: 'p_mistral', name: 'Mistral AI', envKey: 'MISTRAL_API_KEY', signupUrl: 'https://console.mistral.ai', role: 'mesh', endpoint: 'https://api.mistral.ai/v1', model: 'mistral/codestral-latest', key: '', ping: 'no key', pingOk: false },
@@ -146,6 +147,10 @@ const COMPREHENSIVE_FALLBACK_MODELS: ModelOption[] = [
   { id: 'openrouter/meta-llama/llama-3.3-70b-instruct:free', label: 'Llama 3.3 70B (OR free)', provider: 'OpenRouter', speed: 'Powerful · free' },
   { id: 'openrouter/deepseek/deepseek-r1:free', label: 'DeepSeek R1 (OR free)', provider: 'OpenRouter', speed: 'Reasoning · free' },
   { id: 'openrouter/qwen/qwen-2.5-coder-32b-instruct:free', label: 'Qwen 2.5 Coder 32B (OR free)', provider: 'OpenRouter', speed: 'Code · free' },
+  // NexRouter
+  { id: 'nexrouter/claude-fable-5-2', label: 'Claude Fable 5.2 (NR)', provider: 'NexRouter', speed: 'Powerful · 1M context' },
+  { id: 'nexrouter/claude-fable-5-1', label: 'Claude Fable 5.1 (NR)', provider: 'NexRouter', speed: 'Powerful · flagship' },
+  { id: 'nexrouter/claude-fable-5', label: 'Claude Fable 5 (NR)', provider: 'NexRouter', speed: 'Powerful · flagship' },
   { id: 'openrouter/deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro (OR)', provider: 'OpenRouter', speed: 'Powerful · open' },
   { id: 'openrouter/deepseek/deepseek-r1', label: 'DeepSeek R1 (OR)', provider: 'OpenRouter', speed: 'Reasoning · open' },
   { id: 'openrouter/anthropic/claude-3.5-sonnet', label: 'Claude 3.5 Sonnet (OR)', provider: 'OpenRouter', speed: 'Fast' },

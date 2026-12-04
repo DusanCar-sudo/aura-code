@@ -47,7 +47,7 @@ import { loadAllPlugins } from '../plugins/loader.js';
 import { loadProjectSkills } from '../plugins/project-skills.js';
 import { auraHome, auraPath } from '../util/aura-home.js';
 import { installPlugin, removePlugin } from '../plugins/market.js';
-import { PALETTE_COMMANDS } from '../cli/command-palette.js';
+import { PALETTE_COMMANDS, buildHelpCommands } from '../cli/command-palette.js';
 import { PROVIDER_REGISTRY, maskApiKey } from '../setup/provider-registry.js';
 import { saveKey } from '../setup/key-store.js';
 import { routeCatalogueId } from '../providers/provider-descriptors.js';
@@ -802,10 +802,13 @@ export async function startServer(opts: ServeOptions): Promise<void> {
 
   /**
    * The command set the TUI exposes, so the web client's "/" menu is the same
-   * list rather than a copy that drifts. Served from PALETTE_COMMANDS itself.
+   * list rather than a copy that drifts. Built from PALETTE_COMMANDS plus
+   * this project's items (buildHelpCommands), falling back to the static
+   * list — same {id,label,description,category} shape either way.
    */
   app.get('/api/commands', (_req, res) => {
-    res.json({ commands: PALETTE_COMMANDS });
+    try { res.json({ commands: buildHelpCommands(opts.cwd, { workflows: [] }) }); }
+    catch { res.json({ commands: PALETTE_COMMANDS }); }
   });
 
   /**

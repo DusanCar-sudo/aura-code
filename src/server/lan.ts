@@ -97,14 +97,17 @@ function fingerprintOf(certPem: string): string {
   return new crypto.X509Certificate(certPem).fingerprint256;
 }
 
-/** True when the cert still covers every name given and is not near expiry. */
-function certCovers(certPem: string, ips: string[], dnsNames: string[]): boolean {
+/**
+ * True when the cert is readable and not near expiry.
+ *
+ * Intentionally does NOT require every current IP/DNS SAN to match: Aura Droid
+ * verifies the pinned SHA-256 fingerprint rather than IP SANs, and regenerating
+ * the cert whenever DHCP hands out a new Wi-Fi address forces every paired
+ * phone to re-pair.
+ */
+function certStillValid(certPem: string): boolean {
   try {
     const x = new crypto.X509Certificate(certPem);
-    // subjectAltName reads like "IP Address:192.168.1.5, DNS:host.ts.net".
-    const san = x.subjectAltName ?? '';
-    for (const ip of ips) if (!san.includes(`IP Address:${ip}`)) return false;
-    for (const dns of dnsNames) if (!san.includes(`DNS:${dns}`)) return false;
     const validTo = new Date(x.validTo).getTime();
     return Number.isFinite(validTo) && validTo - Date.now() > 7 * 24 * 3600_000;
   } catch {
@@ -112,12 +115,21 @@ function certCovers(certPem: string, ips: string[], dnsNames: string[]): boolean
   }
 }
 
+/** Read the existing LAN cert fingerprint if present, without generating one. */
+export function existingLanCertFingerprint(): string | null {
+  try {
+    const cert = fs.readFileSync(CERT_PATH(), 'utf8');
+    if (!certStillValid(cert)) return null;
+    return fingerprintOf(cert);
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Load the LAN certificate, generating one if it is missing, expiring, or was
- * issued for a different address (which happens whenever DHCP moves the
- * machine). Regenerating changes the fingerprint, so paired phones have to be
- * re-paired — that is the correct failure: a changed key is exactly what
- * pinning is meant to notice.
+ * Load the LAN certificate, generating one only if it is missing, unreadable,
+ * or within 7 days of expiry. Keeping the key stable across Wi-Fi DHCP changes
+ * lets paired phones stay paired permanently.
  */
 export function ensureLanCert(ips: string[], dnsNames: string[] = []): LanCert {
   const certPath = CERT_PATH();
@@ -126,7 +138,7 @@ export function ensureLanCert(ips: string[], dnsNames: string[] = []): LanCert {
   try {
     const cert = fs.readFileSync(certPath, 'utf8');
     const key = fs.readFileSync(keyPath, 'utf8');
-    if (certCovers(cert, ips, dnsNames)) return { cert, key, fingerprint: fingerprintOf(cert) };
+    if (certStillValid(cert)) return { cert, key, fingerprint: fingerprintOf(cert) };
   } catch {
     // Missing or unreadable — fall through and issue a new one.
   }

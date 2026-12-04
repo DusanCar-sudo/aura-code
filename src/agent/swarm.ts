@@ -50,6 +50,10 @@ export interface SwarmRunOptions {
   onAgentUpdate: SwarmAgentUpdateFn;
   /** Polled while agents run; true aborts everything (the tile left execution). */
   shouldStop?: () => boolean;
+  /** Swarm memory + board context appended to every agent's prompt.
+   *  A function gives each agent its own slice — its lessons and track
+   *  record — which is how a member learns across swarms. */
+  sharedContext?: string | ((agent: SwarmAgent) => string);
 }
 
 /**
@@ -57,16 +61,21 @@ export interface SwarmRunOptions {
  * who it is supposed to be, which is what makes concurrent runs a swarm
  * rather than the same call made twice.
  */
-export function agentPrompt(agent: SwarmAgent, task: BoardTask): string {
+export function agentPrompt(agent: SwarmAgent, task: BoardTask, sharedContext?: string | ((agent: SwarmAgent) => string)): string {
+  if (typeof sharedContext === 'function') sharedContext = sharedContext(agent);
   const base = taskPrompt(task);
   const role = agent.role?.trim();
-  if (!role) return base;
-  return [
+  const scoped = !role ? base : [
     `You are ${agent.name}, one member of a parallel agent swarm working a shared objective.`,
     `Your role in the swarm: ${role}. Work within that role and deliver your part of the outcome.`,
+    'Coordinate in public: your final summary is posted to the shared swarm board for @coordinator and the other members.',
+    'Report [blocked], not [done], when a required source is inaccessible (login, missing token, gated UI): say what blocked you and what would unblock it. Never present memory, browser history, or guesses as a substitute for checking the source itself.',
     '',
     base,
   ].join('\n');
+  // Shared context (swarm memory + the coordinator's assignment posts) is
+  // what makes members of one swarm share a past instead of merely a goal.
+  return sharedContext?.trim() ? `${scoped}\n\n${sharedContext.trim()}` : scoped;
 }
 
 /**
@@ -151,7 +160,7 @@ export async function runSwarm(opts: SwarmRunOptions): Promise<SwarmAgentOutcome
       const provider = createProvider({ model: agentModel, ...(inheritedKey ? { apiKey: inheritedKey } : {}), ...(baseUrl ? { baseUrl } : {}) });
       const result = await runAgentLoop({
         provider,
-        task: agentPrompt(agent, task),
+        task: agentPrompt(agent, task, opts.sharedContext),
         context,
         permissions: new PermissionSystem(permission),
         display: silentDisplay(),

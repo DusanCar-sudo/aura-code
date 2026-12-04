@@ -1,5 +1,12 @@
+import * as os from 'os';
+import { execFileSync } from 'child_process';
 import chalk from 'chalk';
-import { pickLanAddress, tailscaleAddress } from '../server/lan.js';
+import {
+  pickLanAddress,
+  tailscaleAddress,
+  tailscaleDnsName,
+  existingLanCertFingerprint,
+} from '../server/lan.js';
 import { createPairingCode, loadDevices, revokeDevice, devicesPath, pendingPairings } from '../server/devices.js';
 
 import { CYAN, ERR } from './diamond.js';
@@ -55,6 +62,29 @@ function listDevices(): number {
   return 0;
 }
 
+function buildPairUri(hosts: string[], port: number, code: string): string {
+  const params = new URLSearchParams();
+  params.set('hosts', hosts.join(','));
+  params.set('port', String(port));
+  params.set('code', code);
+  const hostName = os.hostname().trim();
+  if (hostName) params.set('name', hostName);
+  const fp = existingLanCertFingerprint();
+  if (fp) params.set('fp', fp);
+  return `aura://pair?${params.toString()}`;
+}
+
+function renderQr(payload: string): string | null {
+  try {
+    return execFileSync('qrencode', ['-t', 'ANSIUTF8', '-m', '1', payload], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    }).toString();
+  } catch {
+    return null;
+  }
+}
+
 function addNamedDevice(name: string, port: number): number {
   if (!name.trim()) {
     console.error(ERR('\n  Give the device a name, e.g. aura devices add "Mum\'s phone"\n'));
@@ -66,41 +96,43 @@ function addNamedDevice(name: string, port: number): number {
 
   const wifi = pickLanAddress();
   const ts = tailscaleAddress();
+  const tsDns = ts ? tailscaleDnsName() : null;
+
+  const hosts: string[] = [];
+  if (ts) hosts.push(ts.address);
+  if (tsDns && !hosts.includes(tsDns)) hosts.push(tsDns);
+  if (wifi && !hosts.includes(wifi.address)) hosts.push(wifi.address);
+  if (hosts.length === 0) hosts.push('127.0.0.1');
+
+  const pairUri = buildPairUri(hosts, port, pairing.code);
+  const qr = renderQr(pairUri);
 
   heading(`Pairing "${pairing.name}"`);
-  console.log('  Type this code into the phone:\n');
-  console.log('    ' + CYAN.bold(pairing.code.split('').join(' ')) + '\n');
-  console.log('  On that phone, open Aura and enter:\n');
+  if (qr) {
+    console.log('  Scan this QR code in Aura Droid (one-time permanent setup):\n');
+    for (const line of qr.trimEnd().split('\n')) {
+      console.log('    ' + line);
+    }
+    console.log('');
+  }
+  console.log('  Or paste / open this link on the phone:\n');
+  console.log('    ' + CYAN(pairUri) + '\n');
+  console.log('  Manual entry:\n');
+  console.log('    Code     ' + CYAN.bold(pairing.code.split('').join(' ')));
   if (ts) {
     console.log('    Address  ' + chalk.bold(ts.address)
       + chalk.dim('   (Tailscale — works on any network)'));
+    if (wifi) {
+      console.log('    Wi-Fi    ' + chalk.bold(wifi.address) + chalk.dim(`   (automatic fallback, ${wifi.iface})`));
+    }
   } else if (wifi) {
     console.log('    Address  ' + chalk.bold(wifi.address) + chalk.dim(`   (Wi-Fi, ${wifi.iface})`));
   } else {
     console.log('    Address  ' + chalk.bold('127.0.0.1') + chalk.dim('   (over USB)'));
   }
-  console.log('    Port     ' + chalk.bold(String(port)));
-  console.log('    Code     ' + chalk.bold(pairing.code) + '\n');
-  if (ts) {
-    console.log('  Needs ' + CYAN('aura serve --tailscale')
-      + ' here, and Tailscale installed on the');
-    console.log('  phone, signed into the same account. Then it works from anywhere —');
-    console.log('  mobile data included, nothing exposed to the internet.');
-    if (wifi) {
-      console.log('  ' + chalk.dim(`Same Wi-Fi only: use ${wifi.address} with `)
-        + CYAN('aura serve --lan'));
-    }
-    console.log('');
-  } else if (wifi) {
-    console.log('  Wi-Fi needs the server started with '
-      + CYAN('aura serve --lan') + '. Same network, no cable.');
-    console.log('  ' + chalk.dim('Over USB instead: use 127.0.0.1 and run ')
-      + CYAN(`adb reverse tcp:${port} tcp:${port}`) + '\n');
-  } else {
-    console.log('  Over USB, first run:  ' + CYAN(`adb reverse tcp:${port} tcp:${port}`) + '\n');
-  }
-  console.log(chalk.dim(`  Valid ${minutes} minutes, once. The phone swaps it for a long token`));
-  console.log(chalk.dim('  and stores that, so nobody ever types the long one.') + '\n');
+  console.log('    Port     ' + chalk.bold(String(port)) + '\n');
+  console.log(chalk.dim(`  Valid ${minutes} minutes, once. The phone swaps it for a permanent token`));
+  console.log(chalk.dim('  and saves all addresses above for automatic Wi-Fi / Tailscale failover.') + '\n');
   return 0;
 }
 

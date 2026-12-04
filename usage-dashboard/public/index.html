@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Provider Usage Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <div>
+        <p class="kicker">Inference accounts / Seven providers</p>
+        <h1>Provider Usage Dashboard</h1>
+        <p class="sub">Keys, limits, balances, usage. One page.</p>
+      </div>
+      <div class="actions">
+        <button id="check-all" type="button">Check all</button>
+        <label class="combo">Combo
+          <select id="theme-select">
+            <option value="cream">Cream</option>
+            <option value="dark">Ember</option>
+            <option value="aura">Aura</option>
+          </select>
+        </label>
+      </div>
+    </div>
+  </header>
+  <main id="cards">
+    <p id="loading">Loading providers…</p>
+  </main>
+  <footer>
+    <p>Keys stay on this machine in <code>data/keys.json</code> and are never shown back, only •••• plus the last 4 characters. No provider can look up your account by email, so a key per provider is required.</p>
+  </footer>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -51,6 +51,8 @@ import { handleComputerCommand } from '../cli/repl-computer-commands.js';
 import { handleLessonCommand } from '../cli/repl-lesson-commands.js';
 import { handleStudyCommand } from '../cli/repl-study-commands.js';
 import { handleCostCommand } from '../cli/repl-cost-command.js';
+import { handleSwarmCommand } from '../cli/repl-swarm-commands.js';
+import { refreshSwarmFooter } from '../cli/swarm-footer.js';
 import { handleArchimedesCommand } from '../cli/repl-archimedes-commands.js';
 import { handleUsageCommand } from '../cli/repl-usage-commands.js';
 import { handleSkillsCommand } from '../cli/repl-skills-command.js';
@@ -70,6 +72,7 @@ import { runDoctor, formatDoctorReport } from '../doctor/index.js';
 import { DEFAULTS } from '../config/defaults.js';
 import type { ChildProcess } from 'child_process';
 import { emit, type CommandSurface } from './surface.js';
+import { readGoal, writeGoal } from '../cli/goal.js';
 
 /** Everything a core command needs, and nothing that only a terminal has. */
 export interface CommandCtx {
@@ -162,6 +165,26 @@ function printUsageFooter(
 
 export async function runCoreCommand(input: string, c: CommandCtx): Promise<ReplCommandResult> {
   const unhandled: ReplCommandResult = { handled: false };
+
+  // ── /goal — show, set, or clear the project goal (.aura/goal) ────────────
+  // Works on every surface (terminal, sidecar, web) because it only touches
+  // the filesystem and the project root from loadProjectContext.
+  if (/^[:/]goal(?:\s|$)/.test(input)) {
+    const arg = input.slice('/goal'.length).trim();
+    const root = (c.ctx as { root?: string }).root;
+    if (!arg) {
+      const goal = readGoal(root);
+      if (goal) emit(OK(`  🎯 Goal: ${goal}`));
+      else emit(WARN('  No goal set. `/goal <text>` sets one — it sticks to this project.'));
+    } else if (arg === 'clear') {
+      writeGoal(root, '');
+      emit(WARN('  🎯 Goal cleared.'));
+    } else {
+      const goal = writeGoal(root, arg);
+      emit(OK(`  🎯 Goal set: ${goal}`));
+    }
+    return { handled: true };
+  }
 
   // ── :q — Task queue (with subcommands, keep bare :q as quit) ─────────────
   if (input.startsWith(':q ')) {
@@ -735,6 +758,23 @@ export async function runCoreCommand(input: string, c: CommandCtx): Promise<Repl
   {
     const costResult = await handleCostCommand(input);
     if (costResult) return costResult;
+  }
+
+  // ── Swarm (:swarm, :swarm board, :swarm run) ───────────────────────────
+  // Multi-agent board swarms from the terminal: list tiles, inspect rosters,
+  // and run a roster concurrently through the same orchestrator the web
+  // client uses (agent/swarm.ts). See repl-swarm-commands.ts.
+  {
+    const swarmResult = await handleSwarmCommand(input, {
+      projectRoot: c.ctx.root,
+      context: c.ctx,
+      model: c.providerConfig.model,
+      permissions: c.permissions,
+      display: c.display,
+      buildProvider: c.buildProvider,
+      onSwarmUpdate: () => refreshSwarmFooter(c.ctx.root),
+    });
+    if (swarmResult) return swarmResult;
   }
 
   // ── Computer use (:compon, :compoff, :comp) ─────────────────────────────

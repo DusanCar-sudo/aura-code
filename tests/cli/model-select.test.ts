@@ -6,6 +6,7 @@ import {
   modelIdForNumber,
   modelCount,
   customRouteId,
+  applyAuthRoute,
 } from '../../src/cli/model-select.js';
 
 describe('isProviderChange', () => {
@@ -119,5 +120,26 @@ describe('customRouteId', () => {
   });
   it('leaves ids alone when the provider declares no prefix', () => {
     expect(customRouteId({ prefixes: [] }, 'x')).toBe('x');
+  });
+});
+
+describe('applyAuthRoute — the two doors', () => {
+  const google = { id: 'gemini', name: 'Google AI Studio', desc: '', loginFamily: 'google' as const };
+  const anthropic = { id: 'anthropic', name: 'Anthropic', desc: '', loginFamily: 'anthropic' as const };
+  const meta = { id: 'meta', name: 'Meta AI', desc: '', loginFamily: 'meta' as const };
+  const codex = { id: 'codex', name: 'ChatGPT (Codex)', desc: '', loginFamily: 'codex' as const };
+
+  it('routes Sign in picks through the subscription transport', () => {
+    expect(applyAuthRoute(google, 'login', 'gemini/gemini-2.5-flash')).toBe('google-oauth/gemini-2.5-flash');
+    expect(applyAuthRoute(anthropic, 'login', 'claude-sonnet-5')).toBe('claude-oauth/claude-sonnet-5');
+    expect(applyAuthRoute(meta, 'login', 'meta-oauth/muse-spark-1.3')).toBe('meta-oauth/muse-spark-1.3');
+    expect(applyAuthRoute(codex, 'login', 'codex/gpt-5.3-codex')).toBe('codex/gpt-5.3-codex');
+  });
+
+  it('leaves API-key picks untouched', () => {
+    expect(applyAuthRoute(google, 'api', 'gemini/gemini-2.5-flash')).toBe('gemini/gemini-2.5-flash');
+    expect(applyAuthRoute(anthropic, 'api', 'claude-sonnet-5')).toBe('claude-sonnet-5');
+    expect(applyAuthRoute(meta, 'api', 'meta/Llama-3.3-70B-Instruct')).toBe('meta/Llama-3.3-70B-Instruct');
+    expect(applyAuthRoute(google, undefined, 'gemini-2.5-flash')).toBe('gemini-2.5-flash');
   });
 });

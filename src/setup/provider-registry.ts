@@ -132,6 +132,17 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     ],
   },
   {
+    name: 'NexRouter',
+    baseUrl: 'https://api.nexrouter.ai/v1',
+    envKey: 'NEXROUTER_API_KEY',
+    signupUrl: 'https://nexrouter.ai',
+    models: [
+      { id: 'nexrouter/claude-fable-5', label: 'Claude Fable 5 (NexRouter)', speed: 'Powerful · flagship', contextWindow: 200_000 },
+      { id: 'nexrouter/claude-fable-5-1', label: 'Claude Fable 5.1 (NexRouter)', speed: 'Powerful · flagship', contextWindow: 200_000 },
+      { id: 'nexrouter/claude-fable-5-2', label: 'Claude Fable 5.2 (NexRouter)', speed: 'Powerful · 1M context', contextWindow: 1_000_000 },
+    ],
+  },
+  {
     name: 'OpenRouter',
     baseUrl: 'https://openrouter.ai/api/v1',
     envKey: 'OPENROUTER_API_KEY',

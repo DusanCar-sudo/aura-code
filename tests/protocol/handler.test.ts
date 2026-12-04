@@ -437,6 +437,19 @@ describe('ProtocolHandler', () => {
       expect(r.terminalOnly).toBe(true);
     });
 
+    it('sets, shows and clears only an exact goal command', async () => {
+      const s = await create();
+      const file = path.join(tmp, '.aura', 'goal');
+      expect((await run(s, '/goal\tkeep this')).handled).toBe(true);
+      for (const typo of ['/goals', ':goalkeeper', '/goal-clear']) {
+        expect((await run(s, typo)).handled).toBe(false);
+        expect(fs.readFileSync(file, 'utf8').trim()).toBe('keep this');
+      }
+      expect(((await run(s, ':goal')).output as string[]).join(' ')).toContain('keep this');
+      expect((await run(s, '/goal clear')).handled).toBe(true);
+      expect(fs.existsSync(file)).toBe(false);
+    });
+
     it('reports an unknown command as unhandled rather than answering it', async () => {
       const s = await create();
       const r = await run(s, ':nosuchcommand');

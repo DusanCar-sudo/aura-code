@@ -65,9 +65,10 @@ export interface ProviderDescriptor {
   /**
    * A local OAuth login (never an API key) may stand in when no key is set:
    * `anthropic` reads Claude Code's stored key, `codex` uses the ChatGPT
-   * session, `nous` uses the Portal session. See login-auth.ts.
+   * session, `nous` uses the Portal session, `google` uses the Gemini CLI
+   * OAuth session (~/.gemini/oauth_creds.json). See login-auth.ts.
    */
-  loginAuth?: 'anthropic' | 'codex' | 'nous';
+  loginAuth?: 'anthropic' | 'codex' | 'nous' | 'google' | 'meta';
   /** Literal key for local backends that want a placeholder, not a secret. */
   staticApiKey?: string;
   transport: TransportClass;
@@ -119,7 +120,7 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
   // ── Native transports ─────────────────────────────────────────────────────
   {
     family: 'anthropic', displayName: 'Anthropic',
-    prefixes: [], barePrefixes: ['claude', 'anthropic'],
+    prefixes: ['claude-oauth/'], barePrefixes: ['claude', 'anthropic'],
     apiKeyEnv: ['ANTHROPIC_API_KEY'],
     // Claude Code's stored key (`~/.claude.json` primaryApiKey) is a real
     // Anthropic API key, so it substitutes for the env var with no OAuth flow.
@@ -151,8 +152,9 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
   },
   {
     family: 'google', displayName: 'Google AI Studio',
-    prefixes: ['gemini/'], barePrefixes: ['gemini-'],
+    prefixes: ['gemini/', 'google-oauth/', 'gemini-oauth/'], barePrefixes: ['gemini-'],
     apiKeyEnv: ['GOOGLE_API_KEY'],
+    loginAuth: 'google',
     transport: 'google',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
   },
@@ -285,6 +287,12 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     baseUrl: 'https://openrouter.ai/api/v1',
   },
   {
+    family: 'nexrouter', displayName: 'NexRouter',
+    prefixes: ['nexrouter/'], apiKeyEnv: ['NEXROUTER_API_KEY'],
+    transport: 'openai-compatible',
+    baseUrl: 'https://api.nexrouter.ai/v1',
+  },
+  {
     family: 'xiaomi', displayName: 'Xiaomi MiMo',
     prefixes: ['xiaomi/', 'mimo/'], barePrefixes: ['mimo-'],
     apiKeyEnv: ['XIAOMI_API_KEY'],
@@ -351,6 +359,15 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     apiKeyEnv: ['LLAMA_API_KEY', 'META_API_KEY'],
     transport: 'openai-compatible',
     baseUrl: 'https://api.llama.com/compat/v1', baseUrlEnv: ['LLAMA_BASE_URL'],
+  },
+  {
+    // Muse Code subscription: device-flow login mints a Model API key for
+    // api.meta.ai — no pay-as-you-go key. See loginWithMeta in login-auth.ts.
+    family: 'meta', displayName: 'Meta Muse (Subscription)',
+    prefixes: ['meta-oauth/'],
+    loginAuth: 'meta',
+    transport: 'openai-compatible',
+    baseUrl: 'https://api.meta.ai/v1',
   },
   {
     family: 'mistral', displayName: 'Mistral AI',

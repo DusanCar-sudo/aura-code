@@ -148,13 +148,14 @@ export class OpenAICompatibleProvider implements LLMProvider {
     tools: ToolDefinition[],
     stream: boolean,
   ): Record<string, unknown> {
+    const finalMessages = this.strippedParams.has('image_url') ? stripImageParts(messages) : messages;
     return {
       model: this.model,
       max_tokens: this.maxTokens,
       ...(this.strippedParams.has('temperature') ? {} : { temperature: this.temperature }),
       ...this.penaltyFields(),
       tools: tools.length > 0 ? tools.map(t => toOpenAITool(t, this.model)) : undefined,
-      messages,
+      messages: finalMessages,
       ...(stream
         ? {
             stream: true,
@@ -170,10 +171,10 @@ export class OpenAICompatibleProvider implements LLMProvider {
   }
 
   /**
-   * Self-heal HTTP 400 responses that reject an optional parameter (e.g.
-   * `presence_penalty` fixed at 0, unsupported `reasoning_effort`, etc.) by
-   * caching the stripped parameter for this provider instance and retrying once
-   * per rejected field.
+   * Self-heal HTTP 400/404 responses that reject an optional parameter (e.g.
+   * `presence_penalty` fixed at 0, unsupported `reasoning_effort`, or `image_url`
+   * parts on a text-only endpoint) by caching the stripped parameter for this
+   * provider instance and retrying once per rejected field.
    */
   private async createWithParamHealing<T>(
     makeParams: () => Record<string, unknown>,
@@ -187,18 +188,29 @@ export class OpenAICompatibleProvider implements LLMProvider {
       'enable_thinking',
       'stream_options',
     ] as const;
-    for (let attempt = 0; attempt <= healable.length; attempt++) {
+    const maxAttempts = healable.length + 1;
+    for (let attempt = 0; attempt <= maxAttempts; attempt++) {
       const params = makeParams();
       try {
         return await this.withAuthHint(call(params));
       } catch (err) {
         const status = (err as { status?: number }).status;
-        if (status !== 400 || attempt === healable.length) throw err;
+        if ((status !== 400 && status !== 404) || attempt === maxAttempts) throw err;
         const msg = String(
           (err as { error?: { message?: string }; message?: string }).error?.message
           ?? (err as { message?: string }).message
           ?? '',
         );
+        if (
+          !this.strippedParams.has('image_url')
+          && Array.isArray(params.messages)
+          && hasImageParts(params.messages as OpenAI.ChatCompletionMessageParam[])
+          && /image\s*input|support.*image|does not support image|multimodal/i.test(msg)
+        ) {
+          this.strippedParams.add('image_url');
+          continue;
+        }
+        if (status !== 400) throw err;
         const rejected = healable.find(
           (p) => !this.strippedParams.has(p) && Object.prototype.hasOwnProperty.call(params, p) && new RegExp(`\\b${p}\\b`, 'i').test(msg),
         );
@@ -500,6 +512,27 @@ export function toOpenAITool(t: ToolDefinition, model = ''): OpenAI.ChatCompleti
   };
 }
 
+function hasImageParts(messages: OpenAI.ChatCompletionMessageParam[]): boolean {
+  return messages.some(
+    (m) => Array.isArray(m.content) && m.content.some((p) => (p as { type?: string }).type === 'image_url'),
+  );
+}
+
+function stripImageParts(messages: OpenAI.ChatCompletionMessageParam[]): OpenAI.ChatCompletionMessageParam[] {
+  return messages.map((m) => {
+    if (!Array.isArray(m.content)) return m;
+    if (!m.content.some((p) => (p as { type?: string }).type === 'image_url')) return m;
+    return {
+      ...m,
+      content: m.content.map((p) =>
+        (p as { type?: string }).type === 'image_url'
+          ? { type: 'text' as const, text: '[image omitted: endpoint does not support image input]' }
+          : p,
+      ),
+    } as OpenAI.ChatCompletionMessageParam;
+  });
+}
+
 /** Exported for tests: the tool_result → wire mapping carries a constraint
  *  (images cannot live in a `role: "tool"` message) that is invisible from the
  *  outside and easy to "simplify" back into a broken state. */
@@ -533,10 +566,18 @@ export function toOpenAIMessages(
         out.push({
           role: 'assistant',
           content: msg.content || null,
-          tool_calls: msg.toolCalls.map(tc => ({
-            id: tc.id, type: 'function' as const,
-            function: { name: tc.name, arguments: JSON.stringify(tc.input) },
-          })),
+          tool_calls: msg.toolCalls.map(tc => {
+            let argsStr: string;
+            try {
+              argsStr = JSON.stringify(tc.input ?? {});
+            } catch {
+              argsStr = '{}';
+            }
+            return {
+              id: tc.id, type: 'function' as const,
+              function: { name: tc.name, arguments: argsStr },
+            };
+          }),
         });
       } else {
         out.push({ role: 'assistant', content: msg.content });
@@ -685,6 +726,7 @@ function dashscopeThinking(config: ProviderConfig, effort: string | undefined): 
 function deriveProviderName(config: ProviderConfig): string {
   const m = config.model.toLowerCase();
   if (config.baseUrl?.includes('openrouter')) return 'OpenRouter';
+  if (config.baseUrl?.includes('nexrouter')) return 'NexRouter';
   if (config.baseUrl?.includes('x.ai') || m.includes('grok')) return 'xAI';
   if (config.baseUrl?.includes('api.z.ai') || m.startsWith('glm-')) return 'Zhipu';
   if (config.baseUrl?.includes('localhost') || config.baseUrl?.includes('127.0.0.1')) {
@@ -697,6 +739,7 @@ function deriveProviderName(config: ProviderConfig): string {
 function resolveApiKey(config: ProviderConfig): string {
   const m = config.model.toLowerCase();
   if (config.baseUrl?.includes('openrouter')) return getApiKey('OPENROUTER_API_KEY') ?? '';
+  if (config.baseUrl?.includes('nexrouter')) return getApiKey('NEXROUTER_API_KEY') ?? '';
   if (config.baseUrl?.includes('x.ai') || m.includes('grok')) return getApiKey('XAI_API_KEY') ?? '';
   if (config.baseUrl?.includes('xiaomimimo') || m.startsWith('mimo-')) return getApiKey('XIAOMI_API_KEY') ?? '';
   if (config.baseUrl?.includes('api.z.ai') || m.startsWith('glm-')) return getApiKey('ZHIPU_API_KEY') ?? '';

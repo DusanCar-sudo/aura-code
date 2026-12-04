@@ -5,7 +5,9 @@
  * not an API key:
  *
  *   Codex (ChatGPT)  ~/.codex/auth.json              Responses API
- *   Anthropic        ~/.claude.json `primaryApiKey`  Messages API
+ *   Anthropic        ~/.claude/.credentials.json     Messages API (subscription OAuth)
+ *                    ~/.claude.json `primaryApiKey`  Messages API (stored API key)
+ *   Google           ~/.gemini/oauth_creds.json      Code Assist API
  *   Nous Research    ~/.hermes/auth.json             OpenAI-compatible API
  *
  * Each store is owned by another CLI, so this module is deliberately a
@@ -19,7 +21,9 @@
  * Nothing here ever logs or returns a token anywhere except to the provider
  * that is about to send it.
  */
+import * as crypto from 'crypto';
 import * as fs from 'fs';
+import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
@@ -134,11 +138,15 @@ export function codexAuthFile(): string {
 }
 
 let codexCached: { token: string; accountId?: string; until: number } | undefined;
+let googleCached: { token: string; projectId?: string; until: number } | undefined;
 
 /** Drop the in-memory token caches (tests, and after a forced re-login). */
 export function resetLoginCache(): void {
   codexCached = undefined;
   nousCached = undefined;
+  googleCached = undefined;
+  claudeCached = undefined;
+  metaCached = undefined;
 }
 
 /**
@@ -269,6 +277,137 @@ export function resolveAnthropicLogin(): AnthropicLogin | undefined {
   const cfg = readJson<{ primaryApiKey?: unknown }>(claudeConfigFile());
   const key = typeof cfg?.primaryApiKey === 'string' ? cfg.primaryApiKey.trim() : '';
   return key ? { apiKey: key } : undefined;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Anthropic — Claude subscription OAuth (Claude Code credential store)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const CLAUDE_OAUTH_TOKEN_URL = 'https://console.anthropic.com/v1/oauth/token';
+const CLAUDE_OAUTH_AUTHORIZE_URL = 'https://claude.ai/oauth/authorize';
+/** Public client id of Claude Code; not a secret. */
+const CLAUDE_OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+const CLAUDE_OAUTH_SCOPES = 'user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload';
+/** Refresh this far ahead of expiry. */
+const CLAUDE_REFRESH_SKEW_MS = 5 * 60_000;
+/** Beta header the Messages API requires for subscription OAuth tokens. */
+export const CLAUDE_OAUTH_BETA = 'oauth-2025-04-20';
+
+export interface ClaudeOAuthLogin {
+  accessToken: string;
+  subscriptionType?: string;
+  expiresAt?: number;
+}
+
+interface ClaudeCredentialsStore {
+  claudeAiOauth?: {
+    accessToken?: string;
+    refreshToken?: string;
+    expiresAt?: number;
+    scopes?: string[];
+    subscriptionType?: string;
+  };
+}
+
+/** Claude Code's OAuth credential store (`~/.claude/.credentials.json`). */
+export function claudeCredentialsFile(): string {
+  return path.join(homeDir(), '.claude', '.credentials.json');
+}
+
+function readClaudeOAuthStore(): ClaudeCredentialsStore['claudeAiOauth'] | undefined {
+  return readJson<ClaudeCredentialsStore>(claudeCredentialsFile())?.claudeAiOauth;
+}
+
+/** Whether a Claude subscription OAuth login exists (token may need refresh). */
+export function hasClaudeOAuthLogin(): boolean {
+  const oauth = readClaudeOAuthStore();
+  return !!(oauth && (oauth.accessToken || oauth.refreshToken));
+}
+
+/**
+ * A usable Claude OAuth access token without network I/O, or undefined when
+ * the stored token is expired (call `resolveClaudeOAuthLogin` to refresh).
+ */
+export function peekClaudeOAuthLogin(): ClaudeOAuthLogin | undefined {
+  const oauth = readClaudeOAuthStore();
+  const token = typeof oauth?.accessToken === 'string' ? oauth.accessToken.trim() : '';
+  if (!token) return undefined;
+  const expiresAt = typeof oauth?.expiresAt === 'number' ? oauth.expiresAt : undefined;
+  if (expiresAt !== undefined && expiresAt - Date.now() <= CLAUDE_REFRESH_SKEW_MS) return undefined;
+  return {
+    accessToken: token,
+    ...(oauth?.subscriptionType ? { subscriptionType: oauth.subscriptionType } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+  };
+}
+
+/** Raw stored access token even when expired (provider refreshes before use). */
+export function storedClaudeOAuthToken(): string | undefined {
+  const token = readClaudeOAuthStore()?.accessToken;
+  return typeof token === 'string' && token.trim() ? token.trim() : undefined;
+}
+
+let claudeCached: { token: string; subscriptionType?: string; until: number } | undefined;
+
+async function refreshClaudeOAuthToken(refreshToken: string): Promise<ClaudeOAuthLogin | undefined> {
+  try {
+    const res = await fetch(CLAUDE_OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        client_id: CLAUDE_OAUTH_CLIENT_ID,
+      }),
+      signal: timeoutSignal(20_000),
+    });
+    if (!res.ok) return undefined;
+    const tokens = await res.json() as { access_token?: string; refresh_token?: string; expires_in?: number };
+    if (!tokens.access_token) return undefined;
+    const expiresAt = typeof tokens.expires_in === 'number'
+      ? Date.now() + tokens.expires_in * 1000
+      : Date.now() + 55 * 60_000;
+    const existing = readJson<ClaudeCredentialsStore>(claudeCredentialsFile()) ?? {};
+    writeJsonAtomic(claudeCredentialsFile(), {
+      ...existing,
+      claudeAiOauth: {
+        ...(existing.claudeAiOauth ?? {}),
+        accessToken: tokens.access_token,
+        ...(tokens.refresh_token ? { refreshToken: tokens.refresh_token } : {}),
+        expiresAt,
+      },
+    });
+    const login: ClaudeOAuthLogin = {
+      accessToken: tokens.access_token,
+      ...(existing.claudeAiOauth?.subscriptionType ? { subscriptionType: existing.claudeAiOauth.subscriptionType } : {}),
+      expiresAt,
+    };
+    claudeCached = { token: login.accessToken, subscriptionType: login.subscriptionType, until: expiresAt };
+    return login;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A usable Claude subscription OAuth token, refreshing and persisting the
+ * rotation when the stored one is expired or about to expire.
+ */
+export async function resolveClaudeOAuthLogin(): Promise<ClaudeOAuthLogin | undefined> {
+  if (claudeCached && claudeCached.until - Date.now() > CLAUDE_REFRESH_SKEW_MS) {
+    return { accessToken: claudeCached.token, subscriptionType: claudeCached.subscriptionType, expiresAt: claudeCached.until };
+  }
+  const fresh = peekClaudeOAuthLogin();
+  if (fresh) {
+    claudeCached = {
+      token: fresh.accessToken,
+      subscriptionType: fresh.subscriptionType,
+      until: fresh.expiresAt ?? Date.now() + 55 * 60_000,
+    };
+    return fresh;
+  }
+  const refreshToken = readClaudeOAuthStore()?.refreshToken;
+  return refreshToken ? refreshClaudeOAuthToken(refreshToken) : undefined;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -623,7 +762,686 @@ export function hasCodexLogin(): boolean {
 }
 
 export function hasAnthropicLogin(): boolean {
-  return resolveAnthropicLogin() !== undefined;
+  return resolveAnthropicLogin() !== undefined || hasClaudeOAuthLogin();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Google — Standard Google account OAuth (Gemini CLI / Code Assist store)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export const CODE_ASSIST_ENDPOINT = 'https://cloudcode-pa.googleapis.com';
+const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
+/** Public installed-app OAuth client used by Gemini CLI; not a secret. */
+const GOOGLE_OAUTH_CLIENT_ID = process.env.GOOGLE_OAUTH_CLIENT_ID;
+const GOOGLE_OAUTH_CLIENT_SECRET = process.env.GOOGLE_OAUTH_CLIENT_SECRET;
+const GOOGLE_OAUTH_SCOPES = [
+  'https://www.googleapis.com/auth/cloud-platform',
+  'https://www.googleapis.com/auth/userinfo.email',
+  'https://www.googleapis.com/auth/userinfo.profile',
+].join(' ');
+const GOOGLE_REFRESH_SKEW_MS = 5 * 60_000;
+
+export interface GoogleLogin {
+  accessToken: string;
+  projectId?: string;
+}
+
+interface GoogleCredsStore {
+  access_token?: string;
+  refresh_token?: string;
+  scope?: string;
+  token_type?: string;
+  id_token?: string;
+  expiry_date?: number;
+}
+
+interface GoogleProjectsStore {
+  projects?: Record<string, string>;
+}
+
+export function googleCredsFile(): string {
+  return path.join(homeDir(), '.gemini', 'oauth_creds.json');
+}
+
+export function googleProjectsFile(): string {
+  return path.join(homeDir(), '.gemini', 'projects.json');
+}
+
+/** GCP project ids: 6–30 chars, lowercase, start with a letter, no trailing hyphen. */
+function isValidGcpProjectId(v: string | undefined): v is string {
+  return !!v && /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(v);
+}
+
+/** Aura's own Code Assist project cache (the Gemini CLI store holds folder names, not ids). */
+export function googleProjectFile(): string {
+  return path.join(homeDir(), '.aura', 'google-project.json');
+}
+
+function configuredGoogleProject(): string | undefined {
+  const envProj = process.env.GOOGLE_CLOUD_PROJECT?.trim()
+    || process.env.GOOGLE_CLOUD_PROJECT_ID?.trim()
+    || process.env.GOOGLE_CODE_ASSIST_PROJECT?.trim();
+  if (isValidGcpProjectId(envProj)) return envProj;
+  const own = readJson<{ projectId?: string }>(googleProjectFile())?.projectId;
+  return isValidGcpProjectId(own) ? own : undefined;
+}
+
+function readCachedGoogleProject(): string | undefined {
+  const configured = configuredGoogleProject();
+  if (configured) return configured;
+  // Legacy fallback: Gemini CLI's projects.json maps folders to display names
+  // (e.g. "dusan"), which are NOT project ids — only accept plausible ids.
+  const projects = readJson<GoogleProjectsStore>(googleProjectsFile())?.projects;
+  if (!projects) return undefined;
+  const cwd = process.cwd();
+  if (isValidGcpProjectId(projects[cwd])) return projects[cwd];
+  const first = Object.values(projects).find((v) => isValidGcpProjectId(v));
+  return first;
+}
+
+function cacheGoogleProject(projectId: string): void {
+  if (!isValidGcpProjectId(projectId)) return;
+  writeJsonAtomic(googleProjectFile(), { projectId });
+}
+
+export function hasGoogleLogin(): boolean {
+  const creds = readJson<GoogleCredsStore>(googleCredsFile());
+  return !!(creds && (creds.access_token || creds.refresh_token));
+}
+
+async function refreshGoogleToken(
+  refreshToken: string,
+): Promise<{ accessToken: string; refreshToken?: string; expiryDate?: number; idToken?: string } | undefined> {
+  try {
+    const res = await fetch(GOOGLE_TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        client_id: GOOGLE_OAUTH_CLIENT_ID,
+        client_secret: GOOGLE_OAUTH_CLIENT_SECRET,
+      }).toString(),
+      signal: timeoutSignal(20_000),
+    });
+    if (!res.ok) return undefined;
+    const payload = await res.json() as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      id_token?: string;
+    };
+    if (!payload.access_token) return undefined;
+    return {
+      accessToken: payload.access_token,
+      refreshToken: payload.refresh_token,
+      expiryDate: typeof payload.expires_in === 'number' ? Date.now() + payload.expires_in * 1000 : undefined,
+      idToken: payload.id_token,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchCodeAssistProject(accessToken: string): Promise<string | undefined> {
+  const metadata = {
+    ideType: 'IDE_UNSPECIFIED',
+    platform: 'PLATFORM_UNSPECIFIED',
+    pluginType: 'GEMINI',
+  };
+  // Since Google ended the free individual tier, the default tier
+  // (standard-tier) requires the user's own GCP project. When one is
+  // configured we present it up front; onboardUser then activates it.
+  const configured = configuredGoogleProject();
+  try {
+    const res = await fetch(`${CODE_ASSIST_ENDPOINT}/v1internal:loadCodeAssist`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ metadata, ...(configured ? { cloudaicompanionProject: configured } : {}) }),
+      signal: timeoutSignal(15_000),
+    });
+    if (!res.ok) return configured;
+    const data = await res.json() as {
+      cloudaicompanionProject?: string | { id?: string };
+      allowedTiers?: Array<{ id?: string; isDefault?: boolean; userDefinedCloudaicompanionProject?: boolean }>;
+    };
+    const loaded = typeof data.cloudaicompanionProject === 'string'
+      ? data.cloudaicompanionProject
+      : data.cloudaicompanionProject?.id;
+    if (isValidGcpProjectId(loaded)) return loaded;
+
+    const tier = data.allowedTiers?.find((t) => t.isDefault) ?? data.allowedTiers?.[0];
+    const tierId = tier?.id ?? 'free-tier';
+    if (tier?.userDefinedCloudaicompanionProject && !configured) {
+      // No project to onboard with — the provider will surface the license
+      // error with setup instructions rather than sending a bogus project.
+      return undefined;
+    }
+    const onboard = await fetch(`${CODE_ASSIST_ENDPOINT}/v1internal:onboardUser`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ tierId, metadata, ...(configured ? { cloudaicompanionProject: configured } : {}) }),
+      signal: timeoutSignal(15_000),
+    });
+    if (!onboard.ok) return configured;
+    const op = await onboard.json() as {
+      done?: boolean;
+      response?: { cloudaicompanionProject?: { id?: string } | string };
+    };
+    const proj = op.response?.cloudaicompanionProject;
+    if (typeof proj === 'string' && isValidGcpProjectId(proj)) return proj;
+    if (proj && typeof proj === 'object' && isValidGcpProjectId(proj.id)) return proj.id;
+    return configured;
+  } catch {
+    return configured;
+  }
+}
+
+/**
+ * Resolve a usable Google OAuth access token (and Code Assist project ID),
+ * refreshing `~/.gemini/oauth_creds.json` automatically when expired.
+ */
+export async function resolveGoogleLogin(): Promise<GoogleLogin | undefined> {
+  if (googleCached && googleCached.until - Date.now() > GOOGLE_REFRESH_SKEW_MS) {
+    return { accessToken: googleCached.token, projectId: googleCached.projectId };
+  }
+
+  const creds = readJson<GoogleCredsStore>(googleCredsFile());
+  if (!creds) return undefined;
+
+  const usable = Boolean(
+    creds.access_token
+    && (typeof creds.expiry_date !== 'number' || creds.expiry_date - Date.now() > GOOGLE_REFRESH_SKEW_MS),
+  );
+
+  let accessToken = usable ? creds.access_token : undefined;
+  let until = typeof creds.expiry_date === 'number' ? creds.expiry_date : Date.now() + 30 * 60_000;
+
+  if (!accessToken) {
+    if (!creds.refresh_token) {
+      return creds.access_token
+        ? { accessToken: creds.access_token, projectId: readCachedGoogleProject() }
+        : undefined;
+    }
+    const rotated = await refreshGoogleToken(creds.refresh_token);
+    if (!rotated) return undefined;
+    accessToken = rotated.accessToken;
+    until = rotated.expiryDate ?? Date.now() + 55 * 60_000;
+    writeJsonAtomic(googleCredsFile(), {
+      ...creds,
+      access_token: rotated.accessToken,
+      ...(rotated.refreshToken ? { refresh_token: rotated.refreshToken } : {}),
+      ...(rotated.expiryDate ? { expiry_date: rotated.expiryDate } : {}),
+      ...(rotated.idToken ? { id_token: rotated.idToken } : {}),
+    });
+  }
+
+  let projectId = readCachedGoogleProject();
+  if (!projectId) projectId = await fetchCodeAssistProject(accessToken);
+  if (projectId) cacheGoogleProject(projectId);
+
+  googleCached = { token: accessToken, projectId, until };
+  return { accessToken, projectId };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Interactive browser OAuth flows (`aura login` / `/login`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+function openBrowserUrl(url: string): void {
+  const cmd = process.platform === 'darwin'
+    ? 'open'
+    : process.platform === 'win32'
+      ? 'cmd'
+      : 'xdg-open';
+  const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
+  try {
+    const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
+    child.unref();
+  } catch {
+    // Headless or restricted environment — caller already prints the URL.
+  }
+}
+
+function pkcePair(): { verifier: string; challenge: string; state: string } {
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  const state = crypto.randomBytes(16).toString('hex');
+  return { verifier, challenge, state };
+}
+
+async function waitForOAuthCallback(opts: {
+  callbackPath: string;
+  expectedState: string;
+  preferredPort?: number;
+  buildAuthUrl: (redirectUri: string) => string;
+  log?: (msg: string) => void;
+  timeoutMs?: number;
+}): Promise<{ code: string; redirectUri: string }> {
+  const server = http.createServer();
+  const listenPort = async (port: number) =>
+    new Promise<number>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => {
+        server.off('error', reject);
+        const addr = server.address();
+        resolve(typeof addr === 'object' && addr ? addr.port : port);
+      });
+    });
+
+  let port: number;
+  try {
+    port = await listenPort(opts.preferredPort ?? 0);
+  } catch {
+    port = await listenPort(0);
+  }
+
+  const host = opts.preferredPort === 1455 && port === 1455 ? 'localhost' : '127.0.0.1';
+  const redirectUri = `http://${host}:${port}${opts.callbackPath}`;
+  const authUrl = opts.buildAuthUrl(redirectUri);
+
+  opts.log?.(`Open this URL to sign in:\n  ${authUrl}`);
+  openBrowserUrl(authUrl);
+
+  return new Promise<{ code: string; redirectUri: string }>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      server.close();
+      reject(new Error('Login timed out waiting for browser callback.'));
+    }, opts.timeoutMs ?? 180_000);
+
+    server.on('request', (req, res) => {
+      try {
+        const reqUrl = new URL(req.url ?? '/', `http://${host}:${port}`);
+        if (reqUrl.pathname !== opts.callbackPath) {
+          res.writeHead(404);
+          res.end('Not found');
+          return;
+        }
+        const err = reqUrl.searchParams.get('error');
+        const state = reqUrl.searchParams.get('state');
+        const code = reqUrl.searchParams.get('code');
+        if (err) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<html><body><h2>Aura sign-in failed</h2><p>${err}</p></body></html>`);
+          clearTimeout(timer);
+          server.close();
+          reject(new Error(`OAuth error: ${err}`));
+          return;
+        }
+        if (!code || state !== opts.expectedState) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<html><body><h2>Invalid OAuth state or missing code</h2></body></html>');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<html><body style="font-family:sans-serif;padding:24px"><h2>Signed in to Aura</h2><p>You can close this tab and return to your terminal.</p></body></html>');
+        clearTimeout(timer);
+        server.close();
+        resolve({ code, redirectUri });
+      } catch (e) {
+        clearTimeout(timer);
+        server.close();
+        reject(e instanceof Error ? e : new Error(String(e)));
+      }
+    });
+  });
+}
+
+/** Interactive browser OAuth login for standard Google accounts (Code Assist). */
+export async function loginWithGoogle(log?: (msg: string) => void): Promise<GoogleLogin> {
+  const { verifier, challenge, state } = pkcePair();
+  const { code, redirectUri } = await waitForOAuthCallback({
+    callbackPath: '/oauth2callback',
+    expectedState: state,
+    log,
+    buildAuthUrl: (redir) => {
+      const params = new URLSearchParams({
+        client_id: GOOGLE_OAUTH_CLIENT_ID,
+        redirect_uri: redir,
+        response_type: 'code',
+        scope: GOOGLE_OAUTH_SCOPES,
+        access_type: 'offline',
+        prompt: 'consent',
+        state,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      });
+      return `${GOOGLE_AUTH_URL}?${params.toString()}`;
+    },
+  });
+
+  const res = await fetch(GOOGLE_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: redirectUri,
+      client_id: GOOGLE_OAUTH_CLIENT_ID,
+      client_secret: GOOGLE_OAUTH_CLIENT_SECRET,
+      code_verifier: verifier,
+    }).toString(),
+    signal: timeoutSignal(20_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Google token exchange failed (HTTP ${res.status}): ${await res.text()}`);
+  }
+  const tokens = await res.json() as {
+    access_token?: string;
+    refresh_token?: string;
+    scope?: string;
+    token_type?: string;
+    id_token?: string;
+    expires_in?: number;
+  };
+  if (!tokens.access_token) throw new Error('Google token exchange returned no access_token.');
+
+  const expiryDate = typeof tokens.expires_in === 'number'
+    ? Date.now() + tokens.expires_in * 1000
+    : Date.now() + 55 * 60_000;
+
+  writeJsonAtomic(googleCredsFile(), {
+    access_token: tokens.access_token,
+    ...(tokens.refresh_token ? { refresh_token: tokens.refresh_token } : {}),
+    ...(tokens.scope ? { scope: tokens.scope } : {}),
+    token_type: tokens.token_type ?? 'Bearer',
+    ...(tokens.id_token ? { id_token: tokens.id_token } : {}),
+    expiry_date: expiryDate,
+  });
+
+  const projectId = await fetchCodeAssistProject(tokens.access_token) ?? readCachedGoogleProject();
+  if (projectId) cacheGoogleProject(projectId);
+
+  googleCached = { token: tokens.access_token, projectId, until: expiryDate };
+  return { accessToken: tokens.access_token, projectId };
+}
+
+/** Interactive browser OAuth PKCE login for ChatGPT (Codex store). */
+export async function loginWithCodex(log?: (msg: string) => void): Promise<CodexLogin> {
+  const { verifier, challenge, state } = pkcePair();
+  const { code, redirectUri } = await waitForOAuthCallback({
+    callbackPath: '/auth/callback',
+    preferredPort: 1455,
+    expectedState: state,
+    log,
+    buildAuthUrl: (redir) => {
+      const params = new URLSearchParams({
+        response_type: 'code',
+        client_id: CODEX_CLIENT_ID,
+        redirect_uri: redir,
+        scope: 'openid profile email offline_access',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        id_token_add_organizations: 'true',
+        codex_cli_simplified_flow: 'true',
+        originator: 'codex_cli_rs',
+        state,
+      });
+      return `https://auth.openai.com/oauth/authorize?${params.toString()}`;
+    },
+  });
+
+  const res = await fetch(CODEX_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: redirectUri,
+      client_id: CODEX_CLIENT_ID,
+      code_verifier: verifier,
+    }).toString(),
+    signal: timeoutSignal(20_000),
+  });
+  if (!res.ok) {
+    throw new Error(`ChatGPT token exchange failed (HTTP ${res.status}): ${await res.text()}`);
+  }
+  const tokens = await res.json() as {
+    access_token?: string;
+    refresh_token?: string;
+    id_token?: string;
+  };
+  if (!tokens.access_token) throw new Error('ChatGPT token exchange returned no access_token.');
+
+  const accountId = readAccountId(tokens.id_token);
+  const existing = readJson<CodexTokenStore>(codexAuthFile()) ?? {};
+  writeJsonAtomic(codexAuthFile(), {
+    ...existing,
+    tokens: {
+      ...(existing.tokens ?? {}),
+      access_token: tokens.access_token,
+      ...(tokens.refresh_token ? { refresh_token: tokens.refresh_token } : {}),
+      ...(accountId ? { account_id: accountId } : {}),
+    },
+    last_refresh: new Date().toISOString(),
+  });
+
+  codexCached = undefined;
+  return { accessToken: tokens.access_token, accountId, baseUrl: CODEX_RESPONSES_BASE_URL };
+}
+
+/** Interactive browser OAuth PKCE login for Claude (Claude Code credential store). */
+export async function loginWithClaude(log?: (msg: string) => void): Promise<ClaudeOAuthLogin> {
+  const { verifier, challenge, state } = pkcePair();
+  const { code, redirectUri } = await waitForOAuthCallback({
+    callbackPath: '/callback',
+    expectedState: state,
+    log,
+    buildAuthUrl: (redir) => {
+      const params = new URLSearchParams({
+        code: 'true',
+        client_id: CLAUDE_OAUTH_CLIENT_ID,
+        response_type: 'code',
+        redirect_uri: redir,
+        scope: CLAUDE_OAUTH_SCOPES,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state,
+      });
+      return `${CLAUDE_OAUTH_AUTHORIZE_URL}?${params.toString()}`;
+    },
+  });
+
+  const res = await fetch(CLAUDE_OAUTH_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: redirectUri,
+      client_id: CLAUDE_OAUTH_CLIENT_ID,
+      code_verifier: verifier,
+      state,
+    }),
+    signal: timeoutSignal(20_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Claude token exchange failed (HTTP ${res.status}): ${await res.text()}`);
+  }
+  const tokens = await res.json() as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    account?: { email_address?: string };
+  };
+  if (!tokens.access_token) throw new Error('Claude token exchange returned no access_token.');
+
+  const expiresAt = typeof tokens.expires_in === 'number'
+    ? Date.now() + tokens.expires_in * 1000
+    : Date.now() + 55 * 60_000;
+  const existing = readJson<ClaudeCredentialsStore>(claudeCredentialsFile()) ?? {};
+  writeJsonAtomic(claudeCredentialsFile(), {
+    ...existing,
+    claudeAiOauth: {
+      ...(existing.claudeAiOauth ?? {}),
+      accessToken: tokens.access_token,
+      ...(tokens.refresh_token ? { refreshToken: tokens.refresh_token } : {}),
+      expiresAt,
+      scopes: CLAUDE_OAUTH_SCOPES.split(' '),
+    },
+  });
+
+  claudeCached = { token: tokens.access_token, until: expiresAt };
+  return { accessToken: tokens.access_token, expiresAt };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Meta — Muse Code subscription (device flow → minted Model API key)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const META_DEVICE_AUTHORIZATION_URL = 'https://auth.meta.com/oidc/device/authorization/';
+const META_DEVICE_TOKEN_URL = 'https://auth.meta.com/oidc/device/token/';
+const META_KEY_MINT_URL = 'https://api.meta.ai/muse-code/key';
+/** Public client id of Meta's Muse Code device flow; not a secret. */
+const META_CLIENT_ID = '1031625952748946';
+const META_API_VERSION = '1.0.0';
+const META_DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
+/** Minted Model API keys are re-minted daily, as in Meta's own clients. */
+const META_KEY_TTL_MS = 24 * 60 * 60_000;
+const META_REFRESH_SKEW_MS = 5 * 60_000;
+export const META_API_BASE_URL = 'https://api.meta.ai/v1';
+
+export interface MetaLogin {
+  /** Minted Model API key (`LLM|…`) for https://api.meta.ai/v1. */
+  accessToken: string;
+  expiresAt?: number;
+}
+
+interface MetaAuthStore {
+  /** Durable identity token from the device flow; mints fresh keys. */
+  refresh?: string;
+  access?: string;
+  expires?: number;
+}
+
+/** Aura's own Meta store — Meta has no other CLI store to ride. */
+export function metaAuthFile(): string {
+  return path.join(homeDir(), '.aura', 'meta-auth.json');
+}
+
+function readMetaStore(): MetaAuthStore | undefined {
+  return readJson<MetaAuthStore>(metaAuthFile());
+}
+
+export function hasMetaLogin(): boolean {
+  const store = readMetaStore();
+  return !!(store && (store.access || store.refresh));
+}
+
+let metaCached: { token: string; until: number } | undefined;
+
+async function mintMetaApiKey(identityToken: string): Promise<string | undefined> {
+  try {
+    const res = await fetch(META_KEY_MINT_URL, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${identityToken}`,
+        'Content-Type': 'application/json',
+        'x-api-version': META_API_VERSION,
+      },
+      body: '{}',
+      signal: timeoutSignal(30_000),
+    });
+    if (!res.ok) return undefined;
+    const body = await res.json() as { api_key?: string };
+    return typeof body.api_key === 'string' && body.api_key.trim() ? body.api_key.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A usable Meta Model API key, re-minting from the stored identity token
+ * when the current key is stale (minted keys last about a day).
+ */
+export async function resolveMetaLogin(): Promise<MetaLogin | undefined> {
+  if (metaCached && metaCached.until - Date.now() > META_REFRESH_SKEW_MS) {
+    return { accessToken: metaCached.token, expiresAt: metaCached.until };
+  }
+  const store = readMetaStore();
+  if (!store?.refresh) {
+    return store?.access ? { accessToken: store.access, expiresAt: store.expires } : undefined;
+  }
+  if (store.access && typeof store.expires === 'number' && store.expires - Date.now() > META_REFRESH_SKEW_MS) {
+    metaCached = { token: store.access, until: store.expires };
+    return { accessToken: store.access, expiresAt: store.expires };
+  }
+  const key = await mintMetaApiKey(store.refresh);
+  if (!key) return undefined;
+  const expires = Date.now() + META_KEY_TTL_MS;
+  writeJsonAtomic(metaAuthFile(), { ...store, access: key, expires });
+  metaCached = { token: key, until: expires };
+  return { accessToken: key, expiresAt: expires };
+}
+
+/** Interactive device-code login for a Meta Muse subscription. */
+export async function loginWithMeta(log?: (msg: string) => void): Promise<MetaLogin> {
+  const startRes = await fetch(META_DEVICE_AUTHORIZATION_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body: new URLSearchParams({ client_id: META_CLIENT_ID }).toString(),
+    signal: timeoutSignal(30_000),
+  });
+  if (!startRes.ok) {
+    throw new Error(`Meta login could not be started (HTTP ${startRes.status}): ${await startRes.text()}`);
+  }
+  const device = await startRes.json() as {
+    device_code?: string; user_code?: string;
+    verification_uri?: string; verification_uri_complete?: string;
+    interval?: number; expires_in?: number;
+  };
+  if (!device.device_code || !device.user_code || !(device.verification_uri_complete || device.verification_uri)) {
+    throw new Error('Meta device authorization returned an incomplete response.');
+  }
+  const verifyUrl = device.verification_uri_complete ?? device.verification_uri!;
+  log?.(`Open this URL and enter code ${device.user_code}:\n  ${verifyUrl}`);
+  openBrowserUrl(verifyUrl);
+
+  const deadline = Date.now() + (typeof device.expires_in === 'number' ? device.expires_in : 900) * 1000;
+  let intervalMs = Math.max(1, typeof device.interval === 'number' ? device.interval : 5) * 1000;
+  let identityToken: string | undefined;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+    const res = await fetch(META_DEVICE_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: new URLSearchParams({
+        grant_type: META_DEVICE_GRANT,
+        device_code: device.device_code,
+        client_id: META_CLIENT_ID,
+      }).toString(),
+      signal: timeoutSignal(30_000),
+    });
+    const body = await res.json().catch(() => ({})) as { access_token?: string; error?: string; interval?: number };
+    if (res.ok && body.access_token) { identityToken = body.access_token; break; }
+    if (body.error === 'authorization_pending') continue;
+    if (body.error === 'slow_down') {
+      intervalMs = Math.max(intervalMs + 5_000, (typeof body.interval === 'number' ? body.interval : 0) * 1000);
+      continue;
+    }
+    if (body.error === 'access_denied') throw new Error('Meta login was denied.');
+    if (body.error === 'expired_token') throw new Error('Meta login request expired.');
+    throw new Error(`Meta login failed (HTTP ${res.status}).`);
+  }
+  if (!identityToken) throw new Error('Meta login request expired.');
+
+  const key = await mintMetaApiKey(identityToken);
+  if (!key) throw new Error('Meta did not issue a Model API key. Complete subscription setup at https://dev.meta.ai and retry.');
+  const expires = Date.now() + META_KEY_TTL_MS;
+  writeJsonAtomic(metaAuthFile(), { refresh: identityToken, access: key, expires });
+  metaCached = { token: key, until: expires };
+  return { accessToken: key, expiresAt: expires };
 }
 
 /** Whether any of Aura's login-backed families is signed in on this machine. */
@@ -632,6 +1450,8 @@ export function hasLoginFor(family: string): boolean {
     case 'codex': return hasCodexLogin();
     case 'anthropic': return hasAnthropicLogin();
     case 'nous': return hasNousLogin();
+    case 'google': return hasGoogleLogin();
+    case 'meta': return hasMetaLogin();
     default: return false;
   }
 }

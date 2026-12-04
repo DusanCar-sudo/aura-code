@@ -8,6 +8,72 @@ import { getApiKey, saveToAgentsEnv } from '../util/env.js';
 import { saveKey, validateKeyValue } from '../setup/key-store.js';
 import type { ProviderEntry } from '../providers/live-models.js';
 import { FG_BRIGHT, WARN, CHROME, OK, TEXT_DIM } from './diamond.js';
+import {
+  hasGoogleLogin, hasCodexLogin, hasClaudeOAuthLogin, hasMetaLogin,
+  loginWithGoogle, loginWithCodex, loginWithClaude, loginWithMeta,
+} from '../providers/login-auth.js';
+
+/** How the user will pay for a provider: metered key or subscription login. */
+export type AuthMode = 'api' | 'login';
+
+function isSignedIn(entry: ProviderEntry): boolean {
+  switch (entry.loginFamily) {
+    case 'google': return hasGoogleLogin();
+    case 'codex': return hasCodexLogin();
+    case 'anthropic': return hasClaudeOAuthLogin();
+    case 'meta': return hasMetaLogin();
+    default: return false;
+  }
+}
+
+async function runSignIn(entry: ProviderEntry): Promise<boolean> {
+  const log = (msg: string) => console.log(CHROME(`\n  ${msg}\n`));
+  try {
+    switch (entry.loginFamily) {
+      case 'google': await loginWithGoogle(log); break;
+      case 'codex': await loginWithCodex(log); break;
+      case 'anthropic': await loginWithClaude(log); break;
+      case 'meta': await loginWithMeta(log); break;
+      default: return false;
+    }
+    console.log(OK(`  ✓ Signed in to ${entry.name}. Subscription models are ready.\n`));
+    return true;
+  } catch (e) {
+    console.log(WARN(`  ✗ Sign-in failed: ${e instanceof Error ? e.message : String(e)}\n`));
+    return false;
+  }
+}
+
+/** Route a picked model id through the door the user chose. */
+export function applyAuthRoute(entry: ProviderEntry, authMode: AuthMode | undefined, modelId: string): string {
+  if (authMode !== 'login') return modelId;
+  switch (entry.loginFamily) {
+    case 'google': {
+      if (modelId.startsWith('google-oauth/') || modelId.startsWith('gemini-oauth/')) return modelId;
+      return `google-oauth/${modelId.replace(/^gemini\//, '')}`;
+    }
+    case 'anthropic':
+      return modelId.startsWith('claude-oauth/') ? modelId : `claude-oauth/${modelId}`;
+    case 'meta':
+      return modelId.startsWith('meta-oauth/') ? modelId : `meta-oauth/${modelId.replace(/^meta\//, '')}`;
+    default:
+      return modelId;
+  }
+}
+
+/** [A] API key vs [S] Sign in — the two doors on login-capable providers. */
+async function askAuthChoice(entry: ProviderEntry): Promise<AuthMode | undefined> {
+  console.log(CHROME.bold(`\n  ${entry.name} — how do you want to connect?`));
+  console.log(`  ${CHROME('[A]')} Use API key  ${TEXT_DIM('(pay as you go)')}`);
+  console.log(`  ${CHROME('[S]')} Sign in with account  ${TEXT_DIM('(subscription)')}`);
+  console.log(`  ${TEXT_DIM('ESC Back')}\n`);
+  for (;;) {
+    const k = await readSingleKey();
+    if (k === 'a' || k === 'k') return 'api';
+    if (k === 's') return 'login';
+    if (k === 'escape' || k === 'q') return undefined;
+  }
+}
 
 /**
  * True when switching prevModel → newModel crosses a provider family
@@ -356,10 +422,25 @@ const SELECTOR_STATIC_FALLBACK: Record<string, { id: string; name: string }[]> =
  * when neither has anything. Returns the chosen model id, 'back' on ESC,
  * or undefined on cancel. Never throws.
  */
-export async function showModelSelectorForProvider(providerId: string): Promise<string | 'back' | undefined> {
+/** Subscription-only catalogues that no API-key live fetch can list. */
+const LOGIN_STATIC_MODELS: Record<string, { id: string; name: string }[]> = {
+  codex: [
+    { id: 'codex/gpt-6.2-astra', name: 'GPT-6.2 Astra (ChatGPT)' },
+    { id: 'codex/gpt-5.3-codex', name: 'GPT-5.3 Codex (ChatGPT)' },
+  ],
+  meta: [
+    { id: 'meta-oauth/muse-spark-1.3', name: 'Muse Spark 1.3 (Subscription)' },
+    { id: 'meta-oauth/muse-spark-1.3-contributor', name: 'Muse Spark 1.3 Contributor (Subscription)' },
+    { id: 'meta-oauth/muse-spark-1.2', name: 'Muse Spark 1.2 (Subscription)' },
+    { id: 'meta-oauth/muse-spark-1.1', name: 'Muse Spark 1.1 (Subscription)' },
+  ],
+};
+
+export async function showModelSelectorForProvider(providerId: string, authMode?: AuthMode): Promise<string | 'back' | undefined> {
   const entry = PROVIDER_LIST.find(p => p.id === providerId);
   const customDef = customProviderFor(providerId);
   const title = `${entry?.name ?? customDef?.name ?? providerId} — models`;
+  const loginCatalog = authMode === 'login' ? LOGIN_STATIC_MODELS[providerId] : undefined;
 
   if (providerId === 'custom') {
     const id = (await askLine(CHROME('  Model id (e.g. openrouter/vendor/model, Enter to cancel): '))).trim();
@@ -368,8 +449,9 @@ export async function showModelSelectorForProvider(providerId: string): Promise<
 
   let live: LiveModel[] = [];
   // Known providers only fetch when flagged; unknown ids get a best-effort try.
-  // .aura.json providers list their declared models instead.
-  if (!customDef && (entry ? entry.liveFetch === true : true)) {
+  // .aura.json providers list their declared models instead. Subscription
+  // catalogues (Codex, Meta Muse) skip the key-based fetch entirely.
+  if (!loginCatalog && !customDef && (entry ? entry.liveFetch === true : true)) {
     const spinner = process.stdout.isTTY
       ? setInterval(() => process.stdout.write(`\r  ${CHROME('◐◓◑◒'[Math.floor(Date.now() / 120) % 4])} Fetching models...`), 120)
       : undefined;
@@ -380,7 +462,9 @@ export async function showModelSelectorForProvider(providerId: string): Promise<
     }
   }
 
-  const models: { id: string; label: string; free?: boolean }[] = customDef
+  const models: { id: string; label: string; free?: boolean }[] = loginCatalog
+    ? loginCatalog.map(m => ({ id: m.id, label: m.name }))
+    : customDef
     ? (customDef.models ?? []).map(m => ({ id: customRouteId(customDef, m.id), label: m.name ?? m.id }))
     : live.length > 0
       ? live.map(m => ({ id: m.id, label: m.name ?? m.id, free: m.free }))
@@ -425,6 +509,7 @@ const ROUTE_PREFIX: Record<string, string> = {
   'opencode-zen': 'zen/',
   'opencode-go': 'go-anthropic/',
   openrouter: 'openrouter/',
+  nexrouter: 'nexrouter/',
   ollama: 'ollama/',
   lmstudio: 'lmstudio/',
   groq: 'groq/',
@@ -459,7 +544,7 @@ export function applyRoutePrefix(providerId: string, id: string): string {
   const prefix = ROUTE_PREFIX[providerId];
   if (!prefix || id.startsWith(prefix)) return id;
   // Already carries some other known routing prefix (user typed it fully) — leave alone.
-  if (/^(openrouter|ollama|lmstudio|local|groq|nvidia|gemini|huggingface|deepseek|kimi|qwen|zen|opencode|go-anthropic|zhipu|xiaomi|mimo|xai|minimax|stepfun|fireworks|upstage|arcee|tencent|inception|gmi|kilocode|alibaba|byteplus|fpt|vertex|vertex-google|google-vertex|cerebras|sambanova|mistral|together|nebius|meta|cohere)\//.test(id)) return id;
+  if (/^(nexrouter|openrouter|ollama|lmstudio|local|groq|nvidia|gemini|huggingface|deepseek|kimi|qwen|zen|opencode|go-anthropic|zhipu|xiaomi|mimo|xai|minimax|stepfun|fireworks|upstage|arcee|tencent|inception|gmi|kilocode|alibaba|byteplus|fpt|vertex|vertex-google|google-vertex|cerebras|sambanova|mistral|together|nebius|meta|cohere)\//.test(id)) return id;
   return prefix + id;
 }
 
@@ -608,8 +693,8 @@ async function updateBaseUrlFlow(entry: ProviderEntry): Promise<void> {
   console.log(OK(`  ✓ URL saved`) + TEXT_DIM(` (${envVar} → ${file})\n`));
 }
 
-/** Per-provider action submenu: browse models / update key / change URL. */
-async function providerActionMenu(entry: ProviderEntry): Promise<'models' | 'key' | 'url' | 'back'> {
+/** Per-provider action submenu: models, the two auth doors, base URL. */
+async function providerActionMenu(entry: ProviderEntry): Promise<'models' | 'api' | 'signin' | 'url' | 'back'> {
   const key = entry.envKey ? getApiKey(entry.envKey) : undefined;
   const keyLabel = entry.envKey
     ? (key ? `current: ${maskKey(key)}` : 'not set')
@@ -618,13 +703,19 @@ async function providerActionMenu(entry: ProviderEntry): Promise<'models' | 'key
   console.log(CHROME.bold(`\n  ${entry.name}`));
   console.log(TEXT_DIM(`  ${entry.desc}\n`));
   console.log(`  ${CHROME('[M]')} Browse models`);
-  console.log(`  ${CHROME('[K]')} Update API key  ${TEXT_DIM(`(${keyLabel})`)}`);
+  if (entry.envKey) {
+    console.log(`  ${CHROME('[A]')} Use API key  ${TEXT_DIM(`(pay as you go · ${keyLabel})`)}`);
+  }
+  if (entry.loginFamily) {
+    console.log(`  ${CHROME('[S]')} Sign in with account  ${TEXT_DIM(`(subscription · ${isSignedIn(entry) ? 'signed in ✓' : 'not signed in'})`)}`);
+  }
   console.log(`  ${CHROME('[U]')} Change base URL`);
   console.log(`  ${TEXT_DIM('ESC Back')}\n`);
   for (;;) {
     const k = await readSingleKey();
     if (k === 'm' || k === 'return' || k === 'enter') return 'models';
-    if (k === 'k') return 'key';
+    if ((k === 'a' || k === 'k') && entry.envKey) return 'api';
+    if (k === 's' && entry.loginFamily) return 'signin';
     if (k === 'u') return 'url';
     if (k === 'escape' || k === 'q') return 'back';
   }
@@ -640,7 +731,7 @@ export async function showProviderSelector(): Promise<string | undefined> {
   for (;;) {
     const providers = [...customProviderEntries(), ...PROVIDER_LIST];
     const items: ListItem[] = providers.map(p => {
-      const configured = p.envKey ? Boolean(getApiKey(p.envKey)) : false;
+      const configured = (p.envKey ? Boolean(getApiKey(p.envKey)) : false) || isSignedIn(p);
       return {
         label: `${p.name} ${p.desc}`,
         render: FG_BRIGHT(p.name.padEnd(28))
@@ -652,28 +743,67 @@ export async function showProviderSelector(): Promise<string | undefined> {
     if (r.kind !== 'pick') return undefined;
     const entry = providers[r.index];
 
+    let authMode: AuthMode | undefined;
     submenu: for (;;) {
       const action = await providerActionMenu(entry);
       switch (action) {
         case 'back':
           break submenu;
-        case 'key':
+        case 'api':
+          authMode = 'api';
           await updateApiKeyFlow(entry);
           continue;
+        case 'signin': {
+          authMode = 'login';
+          if (!isSignedIn(entry)) await runSignIn(entry);
+          continue;
+        }
         case 'url':
           await updateBaseUrlFlow(entry);
           continue;
         case 'models': {
-          // Hermes-style: first use of a keyed provider prompts for the key
-          // once, stores it, and moves straight on to the live model list.
-          if (entry.envKey && !getApiKey(entry.envKey)) {
+          if (entry.loginFamily) {
+            // Two doors: pick one when it isn't already settled by what the
+            // user has (key only → API, login only → Sign in, both/neither → ask).
+            if (!authMode) {
+              const hasKey = entry.envKey ? Boolean(getApiKey(entry.envKey)) : false;
+              const signed = isSignedIn(entry);
+              if (hasKey && signed) {
+                authMode = await askAuthChoice(entry);
+                if (!authMode) continue;
+              } else if (signed) {
+                authMode = 'login';
+              } else if (hasKey) {
+                authMode = 'api';
+              } else if (!entry.envKey) {
+                authMode = 'login';
+                if (!isSignedIn(entry) && !(await runSignIn(entry))) continue;
+              } else {
+                authMode = await askAuthChoice(entry);
+                if (!authMode) continue;
+                if (authMode === 'api') {
+                  await updateApiKeyFlow(entry);
+                  if (!getApiKey(entry.envKey)) continue;
+                } else if (!(await runSignIn(entry))) {
+                  continue;
+                }
+              }
+            } else if (authMode === 'login' && !isSignedIn(entry)) {
+              if (!(await runSignIn(entry))) continue;
+            } else if (authMode === 'api' && entry.envKey && !getApiKey(entry.envKey)) {
+              await updateApiKeyFlow(entry);
+              if (!getApiKey(entry.envKey)) continue;
+            }
+          } else if (entry.envKey && !getApiKey(entry.envKey)) {
+            // Hermes-style: first use of a keyed provider prompts for the key
+            // once, stores it, and moves straight on to the live model list.
             console.log(TEXT_DIM(`\n  ${entry.name} needs an API key (${entry.envKey}).`));
             await updateApiKeyFlow(entry);
             if (!getApiKey(entry.envKey)) continue; // declined — back to submenu
           }
-          const model = await showModelSelectorForProvider(entry.id);
+          const model = await showModelSelectorForProvider(entry.id, authMode);
           if (model === 'back') continue;
-          return model;
+          return model ? applyAuthRoute(entry, authMode, model) : model;
         }
       }
     }

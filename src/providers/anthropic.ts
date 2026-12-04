@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { getApiKey } from '../util/env.js';
-import { resolveAnthropicLogin } from './login-auth.js';
+import { resolveAnthropicLogin, resolveClaudeOAuthLogin, peekClaudeOAuthLogin, storedClaudeOAuthToken, CLAUDE_OAUTH_BETA } from './login-auth.js';
 import { withIdleTimeout, streamIdleMs, isStreamStalled } from './stream-timeout.js';
 import type {
   LLMProvider, ProviderConfig, ToolDefinition,
@@ -14,6 +14,9 @@ export class AnthropicProvider implements LLMProvider {
 
   private client: Anthropic;
   private maxTokens: number;
+  private baseUrl?: string;
+  private oauthToken?: string;
+  private useOAuth: boolean;
 
   constructor(config: ProviderConfig, providerName?: string) {
     this.model = config.model;
@@ -21,14 +24,49 @@ export class AnthropicProvider implements LLMProvider {
     // silently cost 96 tokens of output headroom on every call.
     this.maxTokens = config.maxTokens ?? 8192;
     if (providerName) this.name = providerName;
-    this.client = new Anthropic({
+    this.baseUrl = config.baseUrl;
+    const apiKey = config.forceOAuth
+      ? undefined
+      : config.apiKey ?? getApiKey('ANTHROPIC_API_KEY') ?? resolveAnthropicLogin()?.apiKey;
+    // Subscription OAuth (`aura login claude`) is the fallback when no API key
+    // exists: the token goes out as a bearer, not `x-api-key`.
+    const oauth = apiKey ? undefined : peekClaudeOAuthLogin();
+    // Expired access token + refresh token still counts: ensureOAuthClient()
+    // refreshes it before the first request.
+    const oauthToken = oauth?.accessToken ?? (apiKey ? undefined : storedClaudeOAuthToken());
+    this.useOAuth = !!oauthToken;
+    this.oauthToken = oauthToken;
+    this.client = this.buildClient(apiKey, oauthToken);
+  }
+
+  private buildClient(apiKey?: string, oauthToken?: string): Anthropic {
+    return new Anthropic({
       // A stored Claude Code login is the same credential: `primaryApiKey` is a
       // normal sk-ant-api03-… key, so logging in with the CLI is enough to use
       // Anthropic here with ANTHROPIC_API_KEY never set. The SDK itself throws
       // when both are missing, so this fallback is what keeps it constructible.
-      apiKey: config.apiKey ?? getApiKey('ANTHROPIC_API_KEY') ?? resolveAnthropicLogin()?.apiKey,
-      ...(config.baseUrl ? { baseURL: config.baseUrl } : {}),
+      ...(oauthToken
+        ? { authToken: oauthToken, apiKey: null, defaultHeaders: { 'anthropic-beta': CLAUDE_OAUTH_BETA } }
+        : { apiKey }),
+      ...(this.baseUrl ? { baseURL: this.baseUrl } : {}),
     });
+  }
+
+  /** Refresh the OAuth bearer when it rotated/expired; no-op in API-key mode. */
+  private async ensureOAuthClient(): Promise<void> {
+    if (!this.useOAuth) return;
+    const login = await resolveClaudeOAuthLogin();
+    if (login && login.accessToken !== this.oauthToken) {
+      this.oauthToken = login.accessToken;
+      this.client = this.buildClient(undefined, login.accessToken);
+    }
+  }
+
+  private systemFor(system: string): Anthropic.TextBlockParam[] {
+    // Subscription OAuth rejects requests that do not identify as Claude Code.
+    return this.useOAuth
+      ? toCachedSystem(`You are Claude Code, Anthropic's official CLI for Claude.\n\n${system}`)
+      : toCachedSystem(system);
   }
 
   async complete(
@@ -36,11 +74,12 @@ export class AnthropicProvider implements LLMProvider {
     history: HistoryMessage[],
     tools: ToolDefinition[],
   ): Promise<LLMResponse> {
+    await this.ensureOAuthClient();
     const messages = toAnthropicMessages(history);
     const response = await this.client.messages.create({
       model: this.model,
       max_tokens: this.maxTokens,
-      system: toCachedSystem(system),
+      system: this.systemFor(system),
       tools: toCachedTools(tools),
       messages,
     });
@@ -75,13 +114,14 @@ export class AnthropicProvider implements LLMProvider {
     history: HistoryMessage[],
     tools: ToolDefinition[],
   ): AsyncGenerator<StreamChunk> {
+    await this.ensureOAuthClient();
     const messages = toAnthropicMessages(history);
     // Lets the idle guard tear down the socket instead of leaking it.
     const controller = new AbortController();
     const rawStream = this.client.messages.stream({
       model: this.model,
       max_tokens: this.maxTokens,
-      system: toCachedSystem(system),
+      system: this.systemFor(system),
       tools: toCachedTools(tools),
       messages,
     }, { signal: controller.signal });

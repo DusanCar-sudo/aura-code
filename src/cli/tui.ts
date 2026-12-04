@@ -31,7 +31,7 @@ import type { ExecutionPlan, PlanStep } from '../orchestration/types.js';
 import { formatContextBar, formatContextDashboard } from './context-health.js';
 import { gradient, gradientStopFor, TEXT, TEXT_DIM, BG_HEX, CHROME_DIM, RUBY_ACCENT, CHROME, ERR, OK, WARN } from './diamond.js';
 import { onThemeChange } from './theme.js';
-import { PALETTE_COMMANDS, filterCommands, renderPalette, slashSuggestions, type PaletteCommand } from './command-palette.js';
+import { PALETTE_COMMANDS, buildHelpCommands, filterCommands, renderPalette, slashSuggestions, type PaletteCommand } from './command-palette.js';
 import { renderMarkdown } from './markdown.js';
 import { readClipboardSync, readClipboardMediaSync } from '../tools/clipboard.js';
 import { tokenHex } from './diamond.js';
@@ -98,10 +98,17 @@ export function setModeChangeHandler(fn: (mode: AgentMode) => void): void { onMo
 
 // ── Overlay state (command palette, etc.) ──────────────────────────────────
 
-type OverlayType = 'none' | 'palette' | 'session';
+type OverlayType = 'none' | 'palette' | 'session' | 'help';
 let overlay: OverlayType = 'none';
 let overlayQuery = '';
 let overlaySelected = 0;
+let overlayDrawnRows = 0;
+
+/** Aura project root for this TUI session and the dynamic help list built
+ *  from it (built-ins + project items). Static PALETTE_COMMANDS until
+ *  setProjectRoot/setHelpCommands runs — see command-palette.ts. */
+let projectRoot = '';
+let helpCommands: PaletteCommand[] = PALETTE_COMMANDS;
 
 function openOverlay(type: OverlayType): void {
   overlay = type;
@@ -117,6 +124,118 @@ function closeOverlay(): void {
   drawPromptBottom();
 }
 
+// ── Swarm board mode ───────────────────────────────────────────────────────
+//
+// The swarm board advertises `tab switch pane · enter hide message ·
+// f follow · z zoom · esc back`, but a board printed into the scroll region
+// can never receive keys — the chat box below owns every keystroke. So
+// `/swarm board` opens this mode instead: while it is open, handleKey routes
+// keys to the board FIRST and nothing reaches the chat input. Esc (or `i`)
+// hands the keyboard back to chat; the board lives above the input box and
+// the bottom swarm bar keeps updating underneath it.
+
+export type SwarmBoardPane = 'overview' | 'roster' | 'posts';
+export interface SwarmBoardView { pane: SwarmBoardPane; follow: boolean; zoom: boolean; hidePosts: boolean; offset: number }
+export type SwarmBoardSource = (view: SwarmBoardView) => string[];
+
+const SWARM_PANES: SwarmBoardPane[] = ['overview', 'roster', 'posts'];
+let swarmSource: SwarmBoardSource | null = null;
+let swarmView: SwarmBoardView = { pane: 'overview', follow: true, zoom: false, hidePosts: false, offset: 0 };
+let swarmDrawnRows = 0;
+let swarmTimer: ReturnType<typeof setInterval> | null = null;
+
+export function isSwarmBoardOpen(): boolean { return swarmSource !== null; }
+export function getSwarmBoardView(): SwarmBoardView { return { ...swarmView }; }
+
+/** Open the interactive board. Returns false when the TUI input is not live
+ *  (plain terminal), so callers can fall back to printing the board. */
+export function enterSwarmBoard(source: SwarmBoardSource): boolean {
+  if (!inputActive) return false;
+  swarmSource = source;
+  swarmView = { pane: 'overview', follow: true, zoom: false, hidePosts: false, offset: 0 };
+  if (swarmTimer) clearInterval(swarmTimer);
+  // Follow mode: re-read the (persisted, file-backed) board once a second.
+  swarmTimer = setInterval(() => { if (swarmSource && swarmView.follow) drawSwarmBoard(); }, 1000);
+  swarmTimer.unref?.();
+  drawPromptBottom();
+  return true;
+}
+
+export function exitSwarmBoard(): void {
+  if (!swarmSource) return;
+  swarmSource = null;
+  if (swarmTimer) { clearInterval(swarmTimer); swarmTimer = null; }
+  swarmDrawnRows = 0;
+  redrawLiveView();
+  drawPromptBottom();
+}
+
+function swarmPaneAnchor(lines: string[], pane: SwarmBoardPane): number {
+  if (pane === 'overview') return 0;
+  const needle = pane === 'roster' ? 'Roster ·' : 'Posts ·';
+  const idx = lines.findIndex(l => l.replace(/\x1b\[[0-9;]*m/g, '').includes(needle));
+  return idx >= 0 ? idx : 0;
+}
+
+function drawSwarmBoard(): void {
+  if (!swarmSource || scrollMode || fullscreenPrompt) { swarmDrawnRows = 0; return; }
+  const lines = swarmSource({ ...swarmView });
+  const sr = screenRows();
+  const room = Math.max(0, sr - FIXED_BOTTOM - visibleBannerRowCount(sr) - 1);
+  const height = Math.max(0, swarmView.zoom ? room : Math.min(16, room));
+  if (height <= 1) { swarmDrawnRows = 0; return; }
+  const tabs = SWARM_PANES.map(p => p === swarmView.pane ? `[${p}]` : p).join(' · ');
+  const header = TEXT_DIM(`🐝 swarm · ${tabs} · follow ${swarmView.follow ? 'on' : 'off'} · zoom ${swarmView.zoom ? 'on' : 'off'} — tab pane · enter ${swarmView.hidePosts ? 'show' : 'hide'} posts · f follow · z zoom · j/k scroll · esc chat`);
+  const bodyRoom = height - 1;
+  const maxOffset = Math.max(0, lines.length - bodyRoom);
+  swarmView.offset = Math.max(0, Math.min(swarmView.offset, maxOffset));
+  const visible = [header, ...lines.slice(swarmView.offset, swarmView.offset + bodyRoom)];
+  if (swarmDrawnRows > visible.length) {
+    swarmDrawnRows = 0;
+    redrawLiveView();
+  }
+  const width = Math.max(20, cols() - LEAD - MARGIN);
+  const top = sr - FIXED_BOTTOM - visible.length + 1;
+  for (let i = 0; i < visible.length; i++) {
+    rawWrite(`\x1b[${top + i};1H`);
+    clearEol();
+    rawWrite(' '.repeat(LEAD) + fitVisible(visible[i]!, width));
+  }
+  swarmDrawnRows = visible.length;
+  moveCursorToOutputBase(sr);
+}
+
+/**
+ * Board keys, consulted before chat input while the board is open.
+ * Returns true when the key was consumed — consumed keys never reach the
+ * chat box, which is the whole point of the mode. Ctrl-C is left alone so
+ * it keeps its global stop/exit meaning.
+ */
+export function handleSwarmBoardKey(key: string): boolean {
+  if (!swarmSource) return false;
+  if (key === '\x03') return false;
+  const lines = () => { try { return swarmSource!({ ...swarmView }); } catch { return []; } };
+  switch (key) {
+    case '\x1b': case 'i': exitSwarmBoard(); return true;
+    case '\t': {
+      const next = SWARM_PANES[(SWARM_PANES.indexOf(swarmView.pane) + 1) % SWARM_PANES.length]!;
+      swarmView.pane = next;
+      swarmView.offset = swarmPaneAnchor(lines(), next);
+      break;
+    }
+    case '\r': case '\n': swarmView.hidePosts = !swarmView.hidePosts; break;
+    case 'f': swarmView.follow = !swarmView.follow; break;
+    case 'z': swarmView.zoom = !swarmView.zoom; break;
+    case 'j': case '\x1b[B': swarmView.offset += 1; break;
+    case 'k': case '\x1b[A': swarmView.offset = Math.max(0, swarmView.offset - 1); break;
+    case '\x1b[6~': swarmView.offset += 8; break;
+    case '\x1b[5~': swarmView.offset = Math.max(0, swarmView.offset - 8); break;
+    default: return true; // every other key belongs to the board, not chat
+  }
+  drawSwarmBoard();
+  return true;
+}
+
 // ── Slash menu: `/` at the start of the input lists the commands ──────────
 
 const SLASH_MAX_ROWS = 8;
@@ -128,7 +247,33 @@ let slashDrawnRows = 0;
 function slashMatches(): PaletteCommand[] {
   if (overlay !== 'none' || scrollMode || fullscreenPrompt || pendingConfirm) return [];
   if (slashDismissedFor !== null && slashDismissedFor === inputBuffer) return [];
-  return slashSuggestions(inputBuffer);
+  return slashSuggestions(inputBuffer, helpCommands);
+}
+
+/** Paint the palette/help overlay just above the input block, reusing
+ *  renderPalette; redrawLiveView() restores the rows it covered. */
+function drawOverlay(): void {
+  if (overlay !== 'palette' && overlay !== 'help') { overlayDrawnRows = 0; return; }
+  const commands = filterCommands(overlayQuery, helpCommands);
+  const sr = screenRows();
+  const room = Math.max(0, sr - FIXED_BOTTOM - visibleBannerRowCount(sr) - 1);
+  const maxVisible = Math.min(10, Math.max(0, room - 3));
+  if (maxVisible <= 0) { overlayDrawnRows = 0; return; }
+  const width = Math.max(20, cols() - LEAD - MARGIN);
+  const lines = renderPalette(commands, overlayQuery, overlaySelected, maxVisible, width);
+  if (overlayDrawnRows > lines.length) {
+    overlayDrawnRows = 0;
+    redrawLiveView();
+    return;
+  }
+  const top = sr - FIXED_BOTTOM - lines.length + 1;
+  for (let i = 0; i < lines.length; i++) {
+    rawWrite(`\x1b[${top + i};1H`);
+    clearEol();
+    rawWrite(' '.repeat(LEAD) + fitVisible(lines[i]!, width));
+  }
+  overlayDrawnRows = lines.length;
+  moveCursorToOutputBase(sr);
 }
 
 /** Paint the menu just above the input block; redrawLiveView() restores the rows it covered. */
@@ -636,7 +781,14 @@ function drawPromptBottom(): void {
     slashDrawnRows = 0;
     redrawLiveView();
   }
-  drawSlashMenu();
+  if (overlay === 'none' && overlayDrawnRows > 0 && !isSwarmBoardOpen()) {
+    overlayDrawnRows = 0;
+    redrawLiveView();
+    return;
+  }
+  drawOverlay();
+  if (isSwarmBoardOpen()) drawSwarmBoard();
+  else drawSlashMenu();
 }
 
 // ── Fullscreen mode for interactive prompts (wizard etc.) ──────────────────
@@ -1140,6 +1292,7 @@ function redrawLiveView(): void {
   // Rebuilds must hand the cursor back to the output region, not leave it
   // parked in the bottom pane where later writes can smear copies upward.
   moveCursorToOutputBase(sr);
+  drawOverlay();
   drawSlashMenu();
 }
 
@@ -1327,6 +1480,11 @@ export function askInput(prompt: string): Promise<string> {
 // ── Input handling ─────────────────────────────────────────────────────────
 
 function handleChar(ch: string): void {
+  // `?` on an empty box opens the help overlay instead of typing a task.
+  if (ch === '?' && overlay === 'none' && !pendingConfirm && !pendingInput && inputBuffer.length === 0) {
+    openOverlay('help');
+    return;
+  }
   if (ch === '\x03') { // Ctrl-C
     if (overlay !== 'none') { closeOverlay(); return; }
     if (pendingConfirm) {
@@ -1378,9 +1536,17 @@ function handleChar(ch: string): void {
   }
 
   if (ch === '\r' || ch === '\n') {
+    // `:help` (colon form) opens the help overlay; `/help` still submits and
+    // prints HELP_TEXT verbatim in the REPL.
+    if (overlay === 'none' && inputBuffer.trim() === ':help') {
+      inputBuffer = '';
+      cursorPos = 0;
+      openOverlay('help');
+      return;
+    }
     // Overlay Enter
-    if (overlay === 'palette') {
-      const commands = filterCommands(overlayQuery);
+    if (overlay === 'palette' || overlay === 'help') {
+      const commands = filterCommands(overlayQuery, helpCommands);
       if (commands[overlaySelected]) {
         const cmd = commands[overlaySelected];
         closeOverlay();
@@ -1540,6 +1706,9 @@ function handleScrollKey(key: string): void {
 }
 
 function handleKey(key: string): void {
+  // Swarm board mode owns the keyboard while open — tab/z/f/enter/esc must
+  // drive the board, never land in the chat box.
+  if (isSwarmBoardOpen() && handleSwarmBoardKey(key)) return;
   if (scrollMode) {
     // Any printable character leaves scroll mode and is then typed normally —
     // it falls through to the input handling below rather than being consumed.
@@ -1566,6 +1735,8 @@ function handleKey(key: string): void {
   if (key === '\x10') { openOverlay('palette'); return; }
   // Ctrl+L — session switcher (0x0c)
   if (key === '\x0c') { openOverlay('session'); return; }
+  // F1 — help overlay (\x1bOP arrives normalized as \x1b[P, \x1b[11~ as-is)
+  if (key === '\x1b[P' || key === '\x1b[11~') { openOverlay('help'); return; }
 
   if (key === '\x1b' && slashMatches().length > 0) {
     slashDismissedFor = inputBuffer;
@@ -1638,7 +1809,7 @@ function handleKey(key: string): void {
   if (overlay !== 'none') {
     if (key === '\x1b[A') { overlaySelected = Math.max(0, overlaySelected - 1); drawPromptBottom(); return; }
     if (key === '\x1b[B') {
-      const commands = filterCommands(overlayQuery);
+      const commands = filterCommands(overlayQuery, helpCommands);
       overlaySelected = Math.min(commands.length - 1, overlaySelected + 1);
       drawPromptBottom();
       return;
@@ -1799,7 +1970,25 @@ export function setChatId(id: string): void {
   chatId = id;
 }
 
-export function initTui(): void {
+/** Thread the Aura project root through, in the same setter style as
+ *  setChatId/setStatusLine. Rebuilds the dynamic help list synchronously
+ *  (plugins + project skills); callers with workflows loaded can replace
+ *  the result via setHelpCommands. */
+export function setProjectRoot(root: string): void {
+  projectRoot = root;
+  helpCommands = root ? buildHelpCommands(root, { workflows: [] }) : PALETTE_COMMANDS;
+}
+
+export function getProjectRoot(): string { return projectRoot; }
+
+export function setHelpCommands(commands: PaletteCommand[]): void {
+  helpCommands = commands.length > 0 ? commands : PALETTE_COMMANDS;
+}
+
+export function getHelpCommands(): PaletteCommand[] { return helpCommands; }
+
+export function initTui(opts?: { projectRoot?: string }): void {
+  if (opts?.projectRoot) setProjectRoot(opts.projectRoot);
   scrollMode = false;
   leftScrollAt = 0;
   scrollOffset = 0;
@@ -1840,6 +2029,7 @@ export function initTui(): void {
 
 export function destroyTui(): void {
   stopToolSpinner();
+  exitSwarmBoard();
   scrollMode = false;
   // The pager's position is per-view. Leaving it set means the next view in
   // this process starts scrolled to where the last one died — invisible in a

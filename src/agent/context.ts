@@ -17,8 +17,16 @@ export interface ProjectContext {
   graphSummary?: string; // top nodes from graphify-out/graph.json, if present
 }
 
+/** The Aura project root for a working directory: the resolved cwd itself.
+ *  This is the same resolution loadProjectContext uses for ProjectContext.root,
+ *  factored out so surfaces that need the root before/without a full context
+ *  load (e.g. the TUI help list) share one definition. */
+export function resolveAuraRoot(cwd: string): string {
+  return path.resolve(cwd || '.');
+}
+
 export async function loadProjectContext(cwd: string): Promise<ProjectContext> {
-  const root = path.resolve(cwd);
+  const root = resolveAuraRoot(cwd);
   const name = detectProjectName(root);
   const { language, framework } = detectStack(root);
 

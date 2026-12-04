@@ -234,6 +234,7 @@ const OPENAI_COMPAT_MODELS: Record<string, { base: string; envKey: string; prefi
   inception:      { base: 'https://api.inceptionlabs.ai/v1', envKey: 'INCEPTION_API_KEY', prefix: 'inception/' },
   gmi:            { base: 'https://api.gmi-serving.com/v1', envKey: 'GMI_API_KEY',       prefix: 'gmi/' },
   kilocode:       { base: 'https://api.kilocode.ai/api/openrouter', envKey: 'KILOCODE_API_KEY', prefix: 'kilocode/' },
+  nexrouter:      { base: 'https://api.nexrouter.ai/v1', envKey: 'NEXROUTER_API_KEY', prefix: 'nexrouter/' },
   alibaba:        { base: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', envKey: 'ALIBABA_API_KEY', prefix: 'alibaba/' },
   cerebras:       { base: 'https://api.cerebras.ai/v1',     envKey: 'CEREBRAS_API_KEY',  prefix: 'cerebras/' },
   sambanova:      { base: 'https://api.sambanova.ai/v1',    envKey: 'SAMBANOVA_API_KEY', prefix: 'sambanova/' },
@@ -314,6 +315,23 @@ export async function fetchLiveModels(providerId: string): Promise<LiveModel[]> 
         if (!r.ok) return [];
         const d = await r.json() as { data?: { id: string }[] };
         return (d.data ?? []).map(m => ({ id: `lmstudio/${m.id}`, name: m.id }));
+      }
+
+      case 'nexrouter': {
+        const key = getApiKey('NEXROUTER_API_KEY');
+        if (!key) return [];
+        const r = await fetch('https://api.nexrouter.ai/v1/models', {
+          headers: { Authorization: `Bearer ${key}` },
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        });
+        if (!r.ok) return [];
+        const d = await r.json() as {
+          data?: { id: string; name?: string }[]
+        };
+        return (d.data ?? []).map(m => ({
+          id: `nexrouter/${m.id}`,
+          name: m.name ?? m.id,
+        }));
       }
 
       case 'openrouter': {
@@ -405,16 +423,19 @@ export interface ProviderEntry {
   desc: string;
   envKey?: string;       // env var that proves it's configured
   liveFetch?: boolean;   // true = call fetchLiveModels(id)
+  /** Subscription login family offered beside the API key, if any. */
+  loginFamily?: 'google' | 'anthropic' | 'codex' | 'meta';
 }
 
 export const PROVIDER_LIST: ProviderEntry[] = [
   { id: 'deepseek',     name: 'DeepSeek',                  desc: 'V3, R1, coder — direct API',                    envKey: 'DEEPSEEK_API_KEY',    liveFetch: true },
+  { id: 'nexrouter',    name: 'NexRouter',                 desc: 'Pay-per-use aggregator',                  envKey: 'NEXROUTER_API_KEY',   liveFetch: true },
   { id: 'openrouter',   name: 'OpenRouter',                desc: 'Pay-per-use aggregator, free models available',  envKey: 'OPENROUTER_API_KEY',  liveFetch: true },
   { id: 'qwen',         name: 'Qwen Cloud / DashScope',    desc: 'Qwen + multi-provider',                         envKey: 'DASHSCOPE_API_KEY',   liveFetch: true },
   { id: 'minimax',      name: 'MiniMax',                   desc: 'Global, OAuth Coding Plan & China',             envKey: 'MINIMAX_API_KEY',     liveFetch: true },
   { id: 'kimi',         name: 'Kimi / Moonshot',           desc: 'Coding Plan, global & China endpoints',         envKey: 'MOONSHOT_API_KEY',    liveFetch: true },
   { id: 'ollama',       name: 'Ollama (local)',             desc: 'Local models on your GPU — free',               liveFetch: true },
-  { id: 'gemini',       name: 'Google AI Studio',          desc: 'Native Gemini API',                             envKey: 'GOOGLE_API_KEY',      liveFetch: true },
+  { id: 'gemini',       name: 'Google AI Studio',          desc: 'Gemini — API key or Google sign-in',            envKey: 'GOOGLE_API_KEY',      liveFetch: true, loginFamily: 'google' },
   { id: 'glm',          name: 'Z.AI / GLM',                desc: 'Zhipu direct API',                              envKey: 'ZHIPU_API_KEY',       liveFetch: true },
   { id: 'mimo',         name: 'Xiaomi MiMo',               desc: 'MiMo-V2.5 and V2 models',                      envKey: 'XIAOMI_API_KEY',      liveFetch: true },
   { id: 'groq',         name: 'Groq',                      desc: 'Very fast inference',                           envKey: 'GROQ_API_KEY',        liveFetch: true },
@@ -422,7 +443,8 @@ export const PROVIDER_LIST: ProviderEntry[] = [
   { id: 'fpt',          name: 'FPT Cloud AI',              desc: 'Marketplace: DeepSeek, GLM, Qwen, Gemma, GPT-OSS',  envKey: 'FPT_API_KEY',         liveFetch: true },
   { id: 'cloudflare',   name: 'Cloudflare Workers AI',     desc: 'Workers AI OpenAI-compatible endpoint',             envKey: 'CLOUDFLARE_API_TOKEN', liveFetch: false },
   { id: 'byteplus',     name: 'BytePlus ModelArk',         desc: 'DeepSeek V4 Flash/Pro GA, Seed, Kimi',          envKey: 'ARK_API_KEY',         liveFetch: true },
-  { id: 'anthropic',    name: 'Anthropic',                 desc: 'Claude models via API key',                     envKey: 'ANTHROPIC_API_KEY',   liveFetch: true },
+  { id: 'anthropic',    name: 'Anthropic',                 desc: 'Claude — API key or Claude sign-in',            envKey: 'ANTHROPIC_API_KEY',   liveFetch: true, loginFamily: 'anthropic' },
+  { id: 'codex',        name: 'ChatGPT (Codex)',           desc: 'ChatGPT subscription sign-in, no API key',      loginFamily: 'codex' },
   { id: 'openai',       name: 'OpenAI',                    desc: 'GPT models direct API',                         envKey: 'OPENAI_API_KEY',      liveFetch: true },
   { id: 'opencode-zen', name: 'OpenCode Zen',              desc: 'Pay-as-you-go endpoint',                        envKey: 'OPENCODE_API_KEY',    liveFetch: true },
   { id: 'opencode-go',  name: 'OpenCode Go',               desc: '$10/month subscription',                        envKey: 'OPENCODE_GO_API_KEY' },
@@ -446,7 +468,7 @@ export const PROVIDER_LIST: ProviderEntry[] = [
   { id: 'mistral',      name: 'Mistral AI',                desc: 'Codestral & Mistral models',                    envKey: 'MISTRAL_API_KEY',     liveFetch: true },
   { id: 'together',     name: 'Together AI',               desc: 'Open models and fast inference',                envKey: 'TOGETHER_API_KEY',    liveFetch: true },
   { id: 'nebius',       name: 'Nebius AI Studio',          desc: 'Open models & fast inference',                  envKey: 'NEBIUS_API_KEY',      liveFetch: true },
-  { id: 'meta',         name: 'Meta AI (Llama API)',       desc: 'Llama 4 Maverick, Scout, Llama 3.3 direct API', envKey: 'LLAMA_API_KEY',       liveFetch: true },
+  { id: 'meta',         name: 'Meta AI',                   desc: 'Llama API key or Muse subscription sign-in',    envKey: 'LLAMA_API_KEY',       liveFetch: true, loginFamily: 'meta' },
   { id: 'cohere',       name: 'Cohere',                    desc: 'Command R+ models',                             envKey: 'COHERE_API_KEY' },
   { id: 'custom',       name: 'Custom endpoint',           desc: 'Enter URL manually' },
 ];

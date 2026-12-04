@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="sr">
+<head>
+<meta charset="utf-8">
+<title>SRBIJA — BRANITELJI (3D)</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:1920px;height:1080px;overflow:hidden;background:#05070b}
+  #c{position:absolute;inset:0;display:block}
+  #hud{position:absolute;inset:0;pointer-events:none;
+       font-family:"DejaVu Sans",sans-serif}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+<script type="module">
+import * as THREE from './vendor/three.module.min.js';
+
+const W = 1920, H = 1080, DUR = 30;
+const canvas = document.getElementById('c');
+const hud = document.getElementById('hud');
+
+/* ── renderer ─────────────────────────────────────────────── */
+const renderer = new THREE.WebGLRenderer({
+  canvas, antialias: true, preserveDrawingBuffer: true,
+});
+renderer.setSize(W, H, false);
+renderer.setPixelRatio(1);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+
+const scene = new THREE.Scene();
+// No scene fog: exponential fog washed the ridges into exactly the sky
+// colour, so the mountains read as empty grey rather than peaks. Depth
+// is baked into the terrain's vertex colours instead (see below).
+scene.fog = null;
+
+const camera = new THREE.PerspectiveCamera(42, W / H, 1, 3000);
+
+/* ── deterministic noise ──────────────────────────────────── */
+function hash(x, y) {
+  let h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+  return h - Math.floor(h);
+}
+function vnoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y);
+  const xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi), b = hash(xi + 1, yi);
+  const c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1);
+  return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
+}
+function fbm(x, y, oct = 5) {
+  let s = 0, amp = 0.5, f = 1;
+  for (let i = 0; i < oct; i++) { s += amp * vnoise(x * f, y * f); f *= 2.03; amp *= 0.5; }
+  return s;
+}
+
+/* ── terrain: mountains ringing a defended valley ─────────── */
+const SIZE = 1400, SEG = 220;
+
+// A bowl of mountains ringing a low valley floor where the men fight.
+// The rim has to sit inside the camera's view cone (roughly |x| < 260
+// at z ≈ -200), otherwise peaks render off-screen and read as empty sky.
+function heightAt(x, z) {
+  const cx = 10, cz = -30;
+  const dx = x - cx, dz = z - cz;
+  const r = Math.sqrt(dx * dx + dz * dz);
+
+  // Rolling base relief across the whole field.
+  let h = fbm(x * 0.0035 + 11.3, z * 0.0035 + 7.9) * 34
+        + fbm(x * 0.011 + 3.1, z * 0.011 + 9.4) * 10;
+
+  // Rim: rises steeply past RIM_RADIUS so peaks land in frame.
+  const RIM_RADIUS = 205;
+  const RIM_SPAN = 240;
+  const rimRaw = (r - RIM_RADIUS) / RIM_SPAN;
+  const rim = Math.min(Math.max(rimRaw, 0), 1);
+  h += Math.pow(rim, 1.35) * 175 * (0.55 + fbm(x * 0.004, z * 0.004));
+
+  // Keep the fighting floor flat and walkable.
+  const flat = Math.exp(-Math.pow(z / 200, 2))
+             * Math.exp(-Math.pow((x - 10) / 290, 2));
+  h = h * (1 - flat * 0.9) + flat * 3;
+
+  return Math.max(0, h);
+}
+
+const geo=new THREE.PlaneGeometry(SIZE,SIZE,SEG,SEG);
+geo.rotateX(-Math.PI/2);
+{
+const p=geo.attributes.position;
+for(let i=0;i<p.count;i++){
+p.setY(i,heightAt(p.getX(i),p.getZ(i)));
+}
+geo.computeVertexNormals();
+}
+
+// Vertex colours: rock high up, grass in the valley, snow on peaks.
+{
+const p=geo.attributes.position,n=geo.attributes.normal;
+const col=new Float32Array(p.count*3);
+// Lifted well above the night sky value: at 0x4a4a52 the ridges were
+// indistinguishable from empty ground and read as a flat horizon.
+const cRock=new THREE.Color(0x8d8f9c),cGrass=new THREE.Color(0x5b6b4a),
+cSnow=new THREE.Color(0xeef2f8),cDirt=new THREE.Color(0x6b5f48);
+// Atmospheric depth baked in: distant ridges lift toward the sky value
+// so they recede without scene fog flattening them into it.
+const cHaze=new THREE.Color(0x2b3a4e);
+for(let i=0;i<p.count;i++){
+const y=p.getY(i),ny=n.getY(i);
+let c=cGrass.clone().lerp(cDirt,fbm(p.getX(i)*0.02,p.getZ(i)*0.02));
+if(y>40)c=c.clone().lerp(cRock,Math.min(1,(y-40)/55));
+if(y>90&&ny>0.5)c=c.clone().lerp(cSnow,Math.min(1,(y-90)/45));
+// Distance haze: 0 near the camera, 1 at the far rim.
+const d=Math.sqrt(p.getX(i)*p.getX(i)+p.getZ(i)*p.getZ(i));
+c.lerp(cHaze,Math.min(0.72,Math.max(0,(d-180)/420)));
+col[i*3]=c.r;col[i*3+1]=c.g;col[i*3+2]=c.b;
+}
+geo.setAttribute('color',new THREE.BufferAttribute(col,3));
+}
+const terrain=new THREE.Mesh(geo,
+new THREE.MeshStandardMaterial({vertexColors:true,
+roughness:0.95,metalness:0}));
+terrain.receiveShadow=true;terrain.castShadow=true;
+scene.add(terrain);
+
+// Sample terrain height for placing soldiers.
+function groundY(x,z){return heightAt(x,z);}
+
+/* ── soldier: a body built from primitives, driven by InstancedMesh ──
+   One InstancedMesh per body part keeps the draw calls at ~6 for the
+   whole army while still letting every soldier have its own pose.      */
+const PARTS = {
+  torso: new THREE.BoxGeometry(0.62, 0.86, 0.36),
+  head:  new THREE.SphereGeometry(0.20, 10, 8),
+  armL:  new THREE.BoxGeometry(0.16, 0.62, 0.16),
+  armR:  new THREE.BoxGeometry(0.16, 0.62, 0.16),
+  legL:  new THREE.BoxGeometry(0.20, 0.74, 0.20),
+  legR:  new THREE.BoxGeometry(0.20, 0.74, 0.20),
+};
+// Pivot each limb at its top so rotation swings it like a real joint.
+PARTS.armL.translate(0, -0.31, 0);
+PARTS.armR.translate(0, -0.31, 0);
+PARTS.legL.translate(0, -0.37, 0);
+PARTS.legR.translate(0, -0.37, 0);
+
+// Coats are deliberately brighter than a literal uniform colour: at night,
+// under a 0.5-intensity moon, anything darker renders as a black smear.
+const SIDE = {
+  serb:    { coat: new THREE.Color(0x5c86bd), trim: new THREE.Color(0xc23b3b) },
+  invader: { coat: new THREE.Color(0xa07a4e), trim: new THREE.Color(0x9c2f2f) },
+};
+
+
+function makeArmy(count, palette) {
+  const mat = new THREE.MeshStandardMaterial({
+    color: palette.coat,
+    roughness: 0.85,
+    metalness: 0.06,
+    flatShading: true,
+    // A little emissive keeps the army legible at midnight without
+    // pretending the scene is lit — it reads as rim light, not daylight.
+    emissive: palette.coat.clone().multiplyScalar(0.35),
+    emissiveIntensity: 1,
+  });
+  const trimMat = new THREE.MeshStandardMaterial({
+    color: palette.trim,
+    roughness: 0.8,
+    metalness: 0.1,
+    flatShading: true,
+  });
+
+  const parts = {};
+  for (const key of Object.keys(PARTS)) {
+    const m = new THREE.InstancedMesh(PARTS[key], mat, count);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    // InstancedMesh culls against the BASE geometry's bounding sphere, which
+    // sits at the origin — so a whole army vanishes the moment the camera
+    // looks away from (0,0,0). The instances are spread over ~300 units.
+    m.frustumCulled = false;
+    m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    scene.add(m);
+    parts[key] = m;
+  }
+  // A helmet crest so the two sides read apart at a distance.
+  const crestGeo = new THREE.BoxGeometry(0.1, 0.16, 0.34);
+  const crest = new THREE.InstancedMesh(crestGeo, trimMat, count);
+  crest.castShadow = true;
+  crest.frustumCulled = false;
+  crest.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  scene.add(crest);
+  parts.crest = crest;
+
+  return { parts, count };
+}
+
+/* ── posing one soldier ───────────────────────────────────────
+   Every soldier is a root transform plus six limb rotations. The
+   walk cycle is a phase offset per soldier so the line does not
+   march in lockstep like a toy.                                */
+const _m = new THREE.Matrix4();
+const _q = new THREE.Quaternion();
+const _e = new THREE.Euler();
+const _v = new THREE.Vector3();
+const _s = new THREE.Vector3(1, 1, 1);
+
+function poseSoldier(army, i, x, y, z, facing, phase, gait, armSwing) {
+  const { parts } = army;
+
+  // Root: position + yaw.
+  _e.set(0, facing, 0);
+  _q.setFromEuler(_e);
+  _v.set(x, y, z);
+
+  const place = (mesh, ox, oy, oz) => {
+    const off = new THREE.Vector3(ox, oy, oz).applyQuaternion(_q);
+    _m.compose(
+      new THREE.Vector3(_v.x + off.x, _v.y + off.y, _v.z + off.z),
+      _q,
+      _s,
+    );
+    mesh.setMatrixAt(i, _m);
+  };
+
+  // Torso sits at hip height.
+  place(parts.torso, 0, 1.02, 0);
+  place(parts.head, 0, 1.62, 0);
+  place(parts.crest, 0, 1.74, -0.02);
+
+  // Limbs swing about their pivots.
+  const swing = Math.sin(phase) * gait;
+  const swing2 = Math.sin(phase + Math.PI) * gait;
+
+
+  // A limb is the root rotation composed with its own swing about X.
+  const limb = (mesh, ox, oy, oz, rotX) => {
+    const off = new THREE.Vector3(ox, oy, oz).applyQuaternion(_q);
+    const lq = new THREE.Quaternion()
+      .setFromEuler(new THREE.Euler(rotX, 0, 0))
+      .premultiply(_q);
+    _m.compose(
+      new THREE.Vector3(_v.x + off.x, _v.y + off.y, _v.z + off.z),
+      lq,
+      _s,
+    );
+    mesh.setMatrixAt(i, _m);
+  };
+
+  limb(parts.legL, -0.16, 0.74, 0, swing);
+  limb(parts.legR,  0.16, 0.74, 0, swing2);
+  limb(parts.armL, -0.40, 1.38, 0, swing2 * 0.8);
+  limb(parts.armR,  0.40, 1.38, 0, swing * 0.8);
+}
+
+function commitArmy(army) {
+  for (const key of Object.keys(army.parts)) {
+    army.parts[key].instanceMatrix.needsUpdate = true;
+    army.parts[key].count = army.count;
+  }
+}
+
+/* ── the battle ───────────────────────────────────────────────
+   Deterministic: every soldier's position is a pure function of t,
+   so any frame can be rendered in isolation.                    */
+const N_DEF = 120;
+const N_ATK = 220;
+
+const defenders = makeArmy(N_DEF, SIDE.serb);
+const attackers = makeArmy(N_ATK, SIDE.invader);
+
+const LINE_Z = -6;        // where the defenders stand
+const ATK_START_Z = -150; // where the attackers come from
+
+function easeOut(x) {
+  if (x < 0) return 0;
+  if (x > 1) return 1;
+  return 1 - Math.pow(1 - x, 3);
+}
+
+// Fixed per-soldier constants.
+function seed(n, salt) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    out.push({
+      lane: (i / (n - 1)) * 2 - 1,
+      jit: (hash(i * 3.1 + salt, salt * 7.7) - 0.5) * 9,
+      ph: hash(i * 5.3 + salt, salt * 2.9) * Math.PI * 2,
+      sc: 0.88 + hash(i * 7.9 + salt, salt * 4.1) * 0.3,
+    });
+  }
+  return out;
+}
+const defSeed = seed(N_DEF, 11);
+const atkSeed = seed(N_ATK, 29);
+
+// The defenders hold a line and brace as the enemy closes.
+function updateDefenders(t) {
+  const brace = easeOut(Math.min(1, t / DUR));
+  for (let i = 0; i < N_DEF; i++) {
+    const s = defSeed[i];
+    const x = s.lane * 62 + s.jit;
+    const z = LINE_Z + Math.sin(i * 1.7) * 2.2;
+    const y = groundY(x, z);
+    // Facing -Z toward the attackers.
+    poseSoldier(defenders, i, x, y, z, Math.PI,
+      t * (4.2 + brace * 2.6) + s.ph,
+      0.18 + brace * 0.22,
+      0.35);
+  }
+}
+
+// The attackers advance, then break against the line.
+function updateAttackers(t) {
+  const advance = easeOut(Math.min(1, t / (DUR * 0.72)));
+  for (let i = 0; i < N_ATK; i++) {
+    const s = atkSeed[i];
+    const x = s.lane * 78 + s.jit;
+    const rankDelay = (i % 7) * 0.35;
+    const localAdvance = Math.min(1, Math.max(0, (t - rankDelay) / (18 + rankDelay)));
+    const z = ATK_START_Z + (LINE_Z + 26 - ATK_START_Z) * easeOut(localAdvance);
+    const y = groundY(x, z);
+    poseSoldier(attackers, i, x, y, z, Math.PI,
+      t * 7.5 + s.ph,
+      localAdvance > 0.02 ? 0.55 : 0.12,
+      localAdvance > 0.02 ? 1 : 0);
+  }
+}
+
+/* ── sky and light ────────────────────────────────────────────
+   The whole point: it is night while the enemy comes, and the sun
+   rises only once they are broken. `dawn` runs 0 → 1 over the
+   last third of the piece.                                     */
+const skyGeo = new THREE.SphereGeometry(1400, 32, 16);
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  uniforms: {
+    uDawn: { value: 0 },
+    uNightTop: { value: new THREE.Color(0x05070f) },
+    uNightBot: { value: new THREE.Color(0x121a26) },
+    uDawnTop: { value: new THREE.Color(0x2a4a7a) },
+    uDawnBot: { value: new THREE.Color(0xe8a25c) },
+  },
+  vertexShader: `
+    varying vec3 vPos;
+    void main() {
+      vPos = position;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform float uDawn;
+    uniform vec3 uNightTop, uNightBot, uDawnTop, uDawnBot;
+    varying vec3 vPos;
+    void main() {
+      float h = clamp(normalize(vPos).y * 0.5 + 0.5, 0.0, 1.0);
+      vec3 night = mix(uNightBot, uNightTop, h);
+      vec3 dawn = mix(uDawnBot, uDawnTop, h);
+      gl_FragColor = vec4(mix(night, dawn, uDawn), 1.0);
+    }
+  `,
+});
+scene.add(new THREE.Mesh(skyGeo, skyMat));
+
+const moonLight = new THREE.DirectionalLight(0x9fb6e8, 1.15);
+moonLight.position.set(-120, 180, -90);
+moonLight.castShadow = true;
+moonLight.shadow.mapSize.set(2048, 2048);
+moonLight.shadow.camera.near = 10;
+moonLight.shadow.camera.far = 700;
+moonLight.shadow.camera.left = -260;
+moonLight.shadow.camera.right = 260;
+moonLight.shadow.camera.top = 260;
+moonLight.shadow.camera.bottom = -260;
+scene.add(moonLight);
+
+const sunLight = new THREE.DirectionalLight(0xffd9a0, 0);
+sunLight.position.set(160, -20, -60);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(2048, 2048);
+sunLight.shadow.camera.near = 10;
+sunLight.shadow.camera.far = 900;
+sunLight.shadow.camera.left = -300;
+sunLight.shadow.camera.right = 300;
+sunLight.shadow.camera.top = 300;
+sunLight.shadow.camera.bottom = -300;
+scene.add(sunLight);
+
+// Night ambient has to be strong enough to model the ridges; at 1.5 the
+// mountains were lit but their albedo was too low to separate from sky.
+const ambient = new THREE.AmbientLight(0x5a6f96, 2.4);
+scene.add(ambient);
+
+// Firelight on the defending line — warm points that fade at dawn.
+const fireLights = [];
+for (let i = -2; i <= 2; i++) {
+  const fx0 = i * 26;
+  const fz0 = LINE_Z + 4;
+  const base = i === 0 ? 7 : 4;
+  const l = new THREE.PointLight(0xff7a2a, base, 95, 2);
+  l.userData.base = base;
+  l.position.set(fx0, groundY(fx0, fz0) + 1.1, fz0);
+  scene.add(l);
+  fireLights.push(l);
+}
+
+/* ── camera: a slow push over the valley ─────────────────────── */
+function updateCamera(t) {
+  const k = t / DUR;
+  const e = k * k * (3 - 2 * k);
+  // Close enough that a soldier is ~55px tall — at 100 units they were
+  // ~25px and read as specks rather than men.
+  camera.position.set(
+    -26 + e * 14,
+    26 - e * 9,
+    62 - e * 20,
+  );
+  camera.lookAt(0, groundY(0, LINE_Z) + 4.5, LINE_Z + 10);
+}
+
+/* ── the frame ──────────────────────────────────────────────── */
+function render(t) {
+  // Dawn begins once the attack has broken — last third of the piece.
+  const dawnRaw = Math.max(0, (t - DUR * 0.62) / (DUR * 0.38));
+  const dawn = Math.min(1, dawnRaw);
+
+  skyMat.uniforms.uDawn.value = dawn;
+
+  moonLight.intensity = THREE.MathUtils.lerp(1.15, 0.12, dawn);
+  sunLight.intensity = THREE.MathUtils.lerp(0, 3.4, dawn);
+  sunLight.position.set(
+    THREE.MathUtils.lerp(160, -40, dawn),
+    THREE.MathUtils.lerp(-20, -140, dawn),
+    THREE.MathUtils.lerp(-60, -220, dawn),
+  );
+  ambient.intensity = THREE.MathUtils.lerp(2.4, 2.9, dawn);
+  ambient.color.setHex(dawn > .5 ? 0x9fb6d4 : 0x5a6f96);
+
+  // Absolute, not cumulative: `*=` compounded every frame and drove the
+  // firelight to zero within a second, even at midnight.
+  for (const l of fireLights) {
+    l.intensity = l.userData.base * (1 - dawn);
+  }
+
+// Fog is off (see scene setup); the sky shader carries the dawn colour.
+
+updateDefenders(t);
+updateAttackers(t);
+commitArmy(defenders);
+commitArmy(attackers);
+updateCamera(t);
+
+renderer.render(scene,camera);
+}
+
+window.render=render;
+render(0);
+
+// Live playback. ?t=<seconds> freezes on a single frame (used by the
+// offline renderer); otherwise the scene loops continuously.
+const qs=new URLSearchParams(location.search);
+if(qs.has('t')){
+  render(parseFloat(qs.get('t'))||0);
+}else{
+  let t0=performance.now();
+  (function loop(){
+    requestAnimationFrame(loop);
+    render(((performance.now()-t0)/1000)%DUR);
+  })();
+}
+</script>
+</body>
+</html>
