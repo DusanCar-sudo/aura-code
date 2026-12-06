@@ -321,11 +321,17 @@ export function spoolEntry(entry: MailInboxEntry): void {
   const dir = inboxDir();
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, `${entry.id}.json`), JSON.stringify(entry, null, 2));
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
+  // Sort by mtime, not by name: ids are `${user}-${uid}`, so a UID crossing
+  // 10000 sorts BEFORE 9500 lexicographically and the newest entry would be
+  // evicted as "oldest". mtime reflects real write order.
+  const files = fs.readdirSync(dir)
+    .filter((f) => f.endsWith('.json'))
+    .map((f) => ({ f, t: fs.statSync(path.join(dir, f)).mtimeMs }))
+    .sort((a, b) => a.t - b.t);
   while (files.length > MAIL_INBOX_MAX) {
     const oldest = files.shift();
     if (!oldest) break;
-    try { fs.unlinkSync(path.join(dir, oldest)); } catch { /* raced */ }
+    try { fs.unlinkSync(path.join(dir, oldest.f)); } catch { /* raced */ }
   }
 }
 
@@ -333,7 +339,12 @@ export function readSpool(): MailInboxEntry[] {
   const dir = inboxDir();
   if (!fs.existsSync(dir)) return [];
   const out: MailInboxEntry[] = [];
-  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.json')).sort()) {
+  // Chronological order (mtime), same reason as spoolEntry.
+  const names = fs.readdirSync(dir)
+    .filter((x) => x.endsWith('.json'))
+    .map((f) => ({ f, t: fs.statSync(path.join(dir, f)).mtimeMs }))
+    .sort((a, b) => a.t - b.t);
+  for (const { f } of names) {
     try { out.push(JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as MailInboxEntry); }
     catch { /* skip unreadable entry */ }
   }

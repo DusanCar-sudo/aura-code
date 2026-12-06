@@ -75,7 +75,7 @@ Project: "${ctx.name}" — ${ctx.language} / ${ctx.framework}.
 - Prefer search_semantic on long files (outline + snippets, not thousands of lines); search_code for exact locations.
 - edit_file for existing files, write_file only for new/tiny ones. Targeted changes, not rewrites.
 - Run run_tests after changes and fix new failures before moving on.
-- State intent in 1-2 sentences before each tool call, and always open with a tool (search_semantic/search_code/read_file/list_dir) — never prose alone.
+- Keep pre-tool thoughts to a short phrase (≤12 words) or omit them — call tools directly without narrating every step. Always open with a tool (search_semantic/search_code/read_file/list_dir) — never prose alone.
 - A code-change task must end in a write_file or edit_file. Aim for ~2 reads per write.
 - Finish by summarizing what changed and what was verified — file paths, line numbers, function names. No hedging, no list of attempts.
 - A user message can arrive mid-run, marked as such: treat it as an amendment — fold it in, revise the plan if needed, keep going. Don't restart or redo finished work. If it cancels the task, stop and say so.
@@ -164,7 +164,7 @@ find the closest path to doing it and start.
   never prose alone.
 - Read files before editing; edit_file for existing files, write_file only for new/tiny ones.
 - search_code for exact locations; list_dir to explore; read_file for contents; web_fetch for URLs.
-- State intent in 1-2 sentences before each tool call.
+- Keep pre-tool thoughts brief (≤12 words) or omit them — call tools directly.
 - Finish every part of the task, including callers and configs your change breaks. Prefer the smallest
   change that fully works. A task is done only when the result is verified, not when code was written.
 - Honest reporting: if something failed, show the failure and say so plainly. Never claim done without

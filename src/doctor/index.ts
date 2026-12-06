@@ -16,15 +16,28 @@ import { attemptRepair, type RepairResult } from './repair.js';
 import { CHROME, CHROME_DIM, ERR, OK, SOFT, WARN } from '../cli/diamond.js';
 import { tokenHex } from '../cli/diamond.js';
 
+const INSTALL_CATEGORIES = new Set(['build', 'config', 'source', 'assets', 'deps', 'version', 'computer']);
+
+function resolveInstallRoot(projectRoot: string): string {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8')) as { name?: string };
+    if (pkg.name === 'aura-code') return projectRoot;
+  } catch { /* not an aura-code checkout */ }
+  const selfRoot = path.resolve(__dirname, '../..');
+  return fs.existsSync(path.join(selfRoot, 'package.json')) ? selfRoot : projectRoot;
+}
+
 export async function runDoctor(opts: DoctorOptions): Promise<DoctorReport> {
   const { projectRoot, fix = false, offline = false } = opts;
-  const pkg = readPkgVersion(projectRoot);
+  const installRoot = resolveInstallRoot(projectRoot);
+  const pkg = readPkgVersion(installRoot);
 
   // Run all sync checks
   let findings: Finding[] = [];
   for (const check of ALL_CHECKS) {
     try {
-      findings = findings.concat(check.run(projectRoot, offline));
+      const targetRoot = INSTALL_CATEGORIES.has(check.category) ? installRoot : projectRoot;
+      findings = findings.concat(check.run(targetRoot, offline));
     } catch (e) {
       findings.push({
         category: check.category, name: `${check.category} check`,
@@ -49,7 +62,8 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorReport> {
     for (const f of toFix) {
       // Deduplicate by repair key — e.g. "dist directory" and "dist freshness"
       // both map to "rebuild dist", so only do it once.
-      const result = attemptRepair(projectRoot, f);
+      const repairRoot = INSTALL_CATEGORIES.has(f.category) ? installRoot : projectRoot;
+      const result = attemptRepair(repairRoot, f);
       if (!result) continue;
       if (done.has(result.name)) continue;
       done.add(result.name);
@@ -68,7 +82,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorReport> {
     if (fixed.some(n => n.includes('dist') || n === 'entry point' || n === 'dist directory')) {
       const buildCheck = ALL_CHECKS.find(c => c.category === 'build');
       if (buildCheck) {
-        const rechecked = buildCheck.run(projectRoot, offline);
+        const rechecked = buildCheck.run(installRoot, offline);
         // Replace build-category findings with the rechecked ones
         findings = findings.filter(f => f.category !== 'build').concat(rechecked);
       }

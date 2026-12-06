@@ -936,6 +936,7 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
 
     display.contextBar?.(health.snapshot(usage.inputTokens, usage.outputTokens));
 
+    const condenseTurn = typeof display.thought === 'function' && !display.isVerbose?.();
     let responseText = '';
     const responseToolCalls: ToolCall[] = [];
     let finalResponse: { stopReason: 'done' | 'tools' | 'limit' } | null = null;
@@ -961,8 +962,15 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
             // generating. The between-turns check (top of the loop) can't help
             // a model that is 60 seconds into one runaway response.
             if (opts.abortSignal?.aborted) break streamLoop;
-            display.streamText(chunk.text);
             responseText += chunk.text;
+            if (condenseTurn) {
+              // Compact mode: show a live 1-line preview in place on the
+              // thinking row instead of dumping multi-paragraph intermediate
+              // narration into scrollback.
+              display.streamThought?.(responseText);
+            } else {
+              display.streamText(chunk.text);
+            }
             // Breaking out returns the generator, which aborts the request, so
             // the provider stops generating (and billing) the rest of the loop.
             repetition = repGuard.push(chunk.text);
@@ -1033,7 +1041,7 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
       };
     }
 
-    if (responseText) display.streamEnd();
+    if (!condenseTurn && responseText) display.streamEnd();
 
     // The stream ended without a `done` chunk — a runaway/repetition cut-off or
     // a mid-stream abort. The provider still billed the tokens it generated, so
@@ -1253,6 +1261,7 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
     }
 
     if (finalResponse?.stopReason === 'limit') {
+      if (condenseTurn && responseText.trim()) display.thought?.(responseText);
       display.warning('Hit token limit — stopping loop');
       break;
     }
@@ -1297,6 +1306,12 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
     // be told apart from the run's cumulative total — the no-progress ("spin")
     // guard keys on turns that change nothing.
     const turnStartWrites = writeCalls + execCalls;
+
+    // Emit the condensed 1-line chain-of-thought for this intermediate turn
+    // right before running its tools.
+    if (condenseTurn && responseText.trim()) {
+      display.thought?.(responseText);
+    }
 
     for (const call of responseToolCalls) {
       toolCallCount++;

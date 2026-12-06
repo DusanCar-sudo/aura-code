@@ -661,6 +661,57 @@
   margin: 6px 0;
 }
 
+.chat-tools-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-tools-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 560px;
+  background: var(--recess);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--mut);
+  cursor: pointer;
+  text-align: left;
+}
+
+.chat-tools-summary:hover {
+  border-color: var(--acc);
+  color: var(--fg);
+}
+
+.tools-summary-glyph {
+  flex: none;
+  font-size: 11px;
+}
+
+.tools-summary-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tools-summary-time {
+  flex: none;
+  color: var(--dim);
+  font-size: 10.5px;
+}
+
+.tools-summary-caret {
+  flex: none;
+  margin-left: auto;
+  color: var(--dim);
+}
+
 .chat-tools-stack {
   display: flex;
   flex-direction: column;

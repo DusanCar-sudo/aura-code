@@ -11,7 +11,10 @@ import { safeGet, safeSet, detectLocale, type Locale } from '../i18n';
  */
 
 export type PermissionLevel = 'read-only' | 'normal' | 'auto';
-export type Theme = 'dark' | 'light';
+export type Theme = 'dark' | 'light' | 'blade-runner' | 'blade-runner-2049' | 'blade-runner-2099';
+const VALID_THEMES: ReadonlySet<string> = new Set<Theme>([
+  'dark', 'light', 'blade-runner', 'blade-runner-2049', 'blade-runner-2099',
+]);
 
 export interface Settings {
   locale: Locale;
@@ -70,7 +73,7 @@ export function loadSettings(): Settings {
       // Never trust a persisted value into a union — a hand-edited or
       // stale key must not put the UI into a state the engine rejects.
       permission: isPermission(parsed.permission) ? parsed.permission : base.permission,
-      theme: parsed.theme === 'light' ? 'light' : 'dark',
+      theme: typeof parsed.theme === 'string' && VALID_THEMES.has(parsed.theme) ? (parsed.theme as Theme) : 'dark',
       disabledSkills: Array.isArray(parsed.disabledSkills) ? parsed.disabledSkills : [],
       disabledTools: Array.isArray(parsed.disabledTools) ? parsed.disabledTools : [],
     };

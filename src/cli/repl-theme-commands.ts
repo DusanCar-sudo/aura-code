@@ -35,10 +35,10 @@ function swatch(theme: Theme): string {
   return slots.map(s => chalk.bgHex(theme.tokens[s])(' ')).join('') + ' ';
 }
 
-function themeLine(theme: Theme, active: boolean): string {
+function themeLine(theme: Theme, active: boolean, idWidth: number): string {
   const marker = active ? CHROME('●') : FAINT('○');
   const name = active ? TEXT(theme.name) : TEXT_DIM(theme.name);
-  const id = FAINT(theme.id.padEnd(14));
+  const id = FAINT(theme.id.padEnd(idWidth));
   const from = theme.source === 'built-in' ? 'built-in' : tilde(theme.source);
   return `  ${marker} ${id}${swatch(theme)}${name}  ${FAINT(from)}`;
 }
@@ -55,8 +55,10 @@ function wear(id: string): boolean {
 function listThemes(): void {
   const active = currentTheme().id;
   const os = adOSThemeId();
+  const themes = allThemes();
+  const idWidth = Math.max(14, ...themes.map(t => t.id.length + 2));
   const lines = ['\n  Themes — Aura adOS palettes, worn by the TUI\n'];
-  for (const t of allThemes()) lines.push(themeLine(t, t.id === active));
+  for (const t of themes) lines.push(themeLine(t, t.id === active, idWidth));
   if (os) lines.push('', FAINT(`  adOS is wearing "${os}" — :theme sync to follow it.`));
   lines.push('', FAINT(`  Choice saved to ${tilde(auraThemeFile())}`));
   emit(lines.join('\n'));

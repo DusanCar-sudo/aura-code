@@ -104,7 +104,7 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     prefixes: ['go-anthropic/'],
     apiKeyEnv: ['OPENCODE_GO_API_KEY', 'OPENCODE_API_KEY'],
     transport: 'openai-compatible',
-    baseUrl: 'https://opencode.ai/zen/v1',
+    baseUrl: 'https://opencode.ai/zen/go/v1',
     // The Zen entry below owns this URL in the reverse map.
     excludeFromReverseMap: true,
     beforeCustomProviders: true,

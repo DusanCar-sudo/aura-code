@@ -34,6 +34,8 @@ export interface SwarmAgentOutcome {
   success: boolean;
   summary: string;
   files: string[];
+  /** True when the agent reported [blocked] (inaccessible source, missing login). */
+  blocked?: boolean;
 }
 
 /** Progress and completion are pushed to the caller as the swarm runs. */
@@ -54,6 +56,8 @@ export interface SwarmRunOptions {
    *  A function gives each agent its own slice — its lessons and track
    *  record — which is how a member learns across swarms. */
   sharedContext?: string | ((agent: SwarmAgent) => string);
+  /** Wall-clock cap per agent; a stuck agent is aborted and reported, not waited on forever. */
+  agentTimeoutMs?: number;
 }
 
 /**
@@ -78,6 +82,11 @@ export function agentPrompt(agent: SwarmAgent, task: BoardTask, sharedContext?: 
   return sharedContext?.trim() ? `${scoped}\n\n${sharedContext.trim()}` : scoped;
 }
 
+/** An agent that ran fine but said it could not reach a required source. */
+export function isBlocked(o: SwarmAgentOutcome): boolean {
+  return o.blocked === true || /^\s*\[blocked\]/i.test(o.summary ?? '');
+}
+
 /**
  * Fold per-agent outcomes into one tile result. Partial success counts as
  * success — a swarm where 3 of 4 agents delivered has 3 deliverables — but
@@ -89,14 +98,17 @@ export function mergeSwarmOutcomes(outcomes: SwarmAgentOutcome[]): {
   success: boolean;
   files: string[];
 } {
-  const done = outcomes.filter((o) => o.success);
+  const done = outcomes.filter((o) => o.success && !isBlocked(o));
   const failed = outcomes.filter((o) => !o.success);
+  const blocked = outcomes.filter((o) => o.success && isBlocked(o));
   const files = [...new Set(outcomes.flatMap((o) => o.files))].filter(Boolean);
 
-  const header = `🐝 Swarm finished: ${done.length}/${outcomes.length} agents completed.`;
+  const header = `🐝 Swarm finished: ${done.length}/${outcomes.length} agents completed`
+    + (blocked.length ? `, ${blocked.length} blocked` : '')
+    + (failed.length ? `, ${failed.length} failed` : '') + '.';
   const sections = outcomes.map((o) => {
     const icon = o.agent.icon || '•';
-    const mark = o.success ? '✓' : '✗';
+    const mark = !o.success ? '✗' : isBlocked(o) ? '⚠ blocked' : '✓';
     const modelTag = o.agent.model ? ` \`${o.agent.model}\`` : '';
     const body = o.summary?.trim() || (o.success ? '(no summary)' : '(agent failed)');
     return `### ${icon} ${o.agent.name}${modelTag} ${mark}\n${body}`;
@@ -104,7 +116,7 @@ export function mergeSwarmOutcomes(outcomes: SwarmAgentOutcome[]): {
 
   return {
     summary: [header, '', ...sections].join('\n\n'),
-    success: done.length > 0,
+    success: done.length + blocked.length > 0 && done.length > 0,
     files,
   };
 }
@@ -121,6 +133,7 @@ function silentDisplay(): Display {
 }
 
 const SUMMARY_SLICE = 2000;
+const DEFAULT_AGENT_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
  * Run every agent on the task concurrently and report per-agent progress
@@ -130,7 +143,10 @@ export async function runSwarm(opts: SwarmRunOptions): Promise<SwarmAgentOutcome
   const { task, context, model, apiKey, baseUrl, permission, allowedTools, onAgentUpdate } = opts;
 
   const agents = task.swarm?.agents ?? [];
+  const strategy = task.swarm?.strategy ?? 'parallel';
+  const timeoutMs = opts.agentTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS;
   const controllers = new Map<string, AbortController>();
+  let stopped = false;
 
   // The tile being pulled back out of execution is the stop signal — the
   // operator's STOP button already rewrites the column, so the swarm watches
@@ -138,16 +154,24 @@ export async function runSwarm(opts: SwarmRunOptions): Promise<SwarmAgentOutcome
   const stopPoll = opts.shouldStop
     ? setInterval(() => {
         if (opts.shouldStop?.()) {
+          stopped = true;
           for (const c of controllers.values()) c.abort();
         }
       }, 2000)
     : null;
   if (stopPoll) stopPoll.unref?.();
 
-  const runs = agents.map(async (agent): Promise<SwarmAgentOutcome> => {
+  /** Run one agent; `handoff` is extra context (previous stage, lead plan). */
+  const runOne = async (agent: SwarmAgent, handoff = ''): Promise<SwarmAgentOutcome> => {
     const abort = new AbortController();
     controllers.set(agent.id, abort);
+    if (stopped) abort.abort();
     onAgentUpdate(agent.id, { status: 'running' });
+    let timedOut = false;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => { timedOut = true; abort.abort(); }, timeoutMs)
+      : null;
+    timer?.unref?.();
 
     try {
       // The agent's own model wins; the task's model is the fallback. Each
@@ -160,7 +184,7 @@ export async function runSwarm(opts: SwarmRunOptions): Promise<SwarmAgentOutcome
       const provider = createProvider({ model: agentModel, ...(inheritedKey ? { apiKey: inheritedKey } : {}), ...(baseUrl ? { baseUrl } : {}) });
       const result = await runAgentLoop({
         provider,
-        task: agentPrompt(agent, task, opts.sharedContext),
+        task: agentPrompt(agent, task, opts.sharedContext) + (handoff ? `\n\n${handoff}` : ''),
         context,
         permissions: new PermissionSystem(permission),
         display: silentDisplay(),
@@ -176,38 +200,70 @@ export async function runSwarm(opts: SwarmRunOptions): Promise<SwarmAgentOutcome
           .filter((t) => (t.name === 'write_file' || t.name === 'edit_file') && typeof t.input?.path === 'string')
           .map((t) => String(t.input.path)),
       ));
+      const summary = result.summary.slice(0, SUMMARY_SLICE);
       return {
         agent,
-        success: result.success,
-        summary: result.summary.slice(0, SUMMARY_SLICE),
+        success: result.success && !timedOut,
+        summary: timedOut ? `Timed out after ${Math.round(timeoutMs / 1000)}s. ${summary}`.trim() : summary,
         files,
+        ...(/^\s*\[blocked\]/i.test(summary) ? { blocked: true } : {}),
       };
     } catch (e) {
       return {
         agent,
         success: false,
-        summary: abort.signal.aborted
-          ? 'Stopped by operator.'
-          : (e instanceof Error ? e.message : String(e)).slice(0, SUMMARY_SLICE),
+        summary: timedOut
+          ? `Timed out after ${Math.round(timeoutMs / 1000)}s.`
+          : abort.signal.aborted
+            ? 'Stopped by operator.'
+            : (e instanceof Error ? e.message : String(e)).slice(0, SUMMARY_SLICE),
         files: [],
       };
     } finally {
+      if (timer) clearTimeout(timer);
       controllers.delete(agent.id);
     }
+  };
+
+  const skipped = (agent: SwarmAgent, why: string): SwarmAgentOutcome => ({
+    agent, success: false, summary: why, files: [],
   });
 
-  const settled = await Promise.allSettled(runs);
-  if (stopPoll) clearInterval(stopPoll);
-
-  const outcomes: SwarmAgentOutcome[] = settled.map((r, i) => {
-    if (r.status === 'fulfilled') return r.value;
-    return {
-      agent: agents[i],
-      success: false,
-      summary: r.reason instanceof Error ? r.reason.message : String(r.reason),
-      files: [],
-    };
-  });
+  let outcomes: SwarmAgentOutcome[];
+  try {
+    if (strategy === 'pipeline') {
+      outcomes = [];
+      let carry = '';
+      for (const agent of agents) {
+        const prev = outcomes[outcomes.length - 1];
+        if (stopped || (prev && !prev.success)) {
+          outcomes.push(skipped(agent, stopped ? 'Stopped by operator.' : `Skipped: stage "${prev?.agent.name}" did not finish.`));
+          continue;
+        }
+        const out = await runOne(agent, carry);
+        outcomes.push(out);
+        carry = pipelineHandoff(out);
+      }
+    } else if (strategy === 'hierarchical' && agents.length > 1) {
+      const [lead, ...workers] = agents;
+      const plan = await runOne(lead!, 'You are the LEAD. Do not implement: break the objective into one clear, non-overlapping assignment per worker (' + workers.map((w) => w.name).join(', ') + ') and reply with that plan.');
+      if (!plan.success || stopped) {
+        outcomes = [plan, ...workers.map((w) => skipped(w, 'Skipped: the lead did not produce a plan.'))];
+      } else {
+        const planText = `The lead's plan (follow your own part, do not do others'):\n${plan.summary}`;
+        const results = await Promise.all(workers.map((w) => runOne(w, planText)));
+        const review = await runOne(lead!, 'Review the workers\' results below. Reply with a short synthesis: what is done, what is wrong, what remains.\n\n' + results.map((r) => `## ${r.agent.name} (${r.success ? 'ok' : 'failed'})\n${r.summary}`).join('\n\n'));
+        outcomes = [{ ...review, files: [...new Set([...review.files, ...results.flatMap((r) => r.files)])] }, ...results];
+      }
+    } else {
+      const settled = await Promise.allSettled(agents.map((a) => runOne(a)));
+      outcomes = settled.map((r, i) => r.status === 'fulfilled'
+        ? r.value
+        : skipped(agents[i]!, r.reason instanceof Error ? r.reason.message : String(r.reason)));
+    }
+  } finally {
+    if (stopPoll) clearInterval(stopPoll);
+  }
 
   // Push final per-agent state so the tile carries who did what even if the
   // merged write below is the only other survivor.
@@ -219,4 +275,10 @@ export async function runSwarm(opts: SwarmRunOptions): Promise<SwarmAgentOutcome
   }
 
   return outcomes;
+}
+
+/** What the next pipeline stage is told about the previous stage's work. */
+export function pipelineHandoff(o: SwarmAgentOutcome): string {
+  const files = o.files.length ? `\nFiles it changed: ${o.files.join(', ')}` : '';
+  return `Previous stage (${o.agent.name}) finished with this result — build on it, do not redo it:\n${o.summary}${files}`;
 }

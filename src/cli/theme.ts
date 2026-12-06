@@ -188,6 +188,9 @@ const VIOLET_DUSK_GRADIENT: [string, string, string, string] = ['#7a4636', '#a05
 
 const NATURE_GRADIENT: [string, string, string, string] = ['#535c37', '#9a8a4f', '#e7cf85', '#f2ebc9'];
 const NATURE_CREAM_GRADIENT: [string, string, string, string] = ['#b9ba9f', '#8b8e7a', '#535c37', '#3b4232'];
+const BLADE_RUNNER_GRADIENT: [string, string, string, string] = ['#134e6f', '#1d8a99', '#2de2e6', '#ff9e2c'];
+const BLADE_RUNNER_2049_GRADIENT: [string, string, string, string] = ['#6b2d0c', '#b84c14', '#f27d26', '#f7c56b'];
+const BLADE_RUNNER_2099_GRADIENT: [string, string, string, string] = ['#4f195c', '#a8227a', '#ff3b9a', '#3df5ff'];
 
 const BUILTINS: Theme[] = [
   // Nature — the Aura Droid palette (BRAND.md §5.2): forest ground, cream text, gold light.
@@ -266,6 +269,30 @@ const BUILTINS: Theme[] = [
     chrome: '#c2185b', accent: '#c2185b', accent2: '#7b1fa2',
     ok: '#2e7d32', warn: '#b26a00', err: '#c62828', info: '#1565c0', cyan: '#00838f', ruby: '#c62828',
   }, { dark: false }),
+
+  // Blade Runner (1982) — LA 2019 rain-noir: midnight indigo, searchlight cyan, Tyrell sodium amber & neon crimson.
+  makeTheme('blade-runner', 'Blade Runner', {
+    bg: '#060911', bgAlt: '#0b111e', panelBg: '#111a2b', line: '#1f2e47',
+    fg: '#d8e7f2', fgBright: '#f4fbff', dim: '#758fa8', faint: '#41556b', soft: '#a8cde0',
+    chrome: '#2de2e6', chromeDim: '#1b6f7a', accent: '#2de2e6', accent2: '#ff9e2c',
+    ok: '#38d996', warn: '#ff9e2c', err: '#ff3864', info: '#4cc9f0', cyan: '#2de2e6', ruby: '#ff2e63',
+  }, { dark: true, gradient: BLADE_RUNNER_GRADIENT }),
+
+  // Blade Runner 2049 — Deakins amber dust & Wallace concrete: charred umber, Vegas orange, holographic Joi cyan.
+  makeTheme('blade-runner-2049', 'Blade Runner 2049', {
+    bg: '#0c0907', bgAlt: '#15100c', panelBg: '#1e1611', line: '#36271c',
+    fg: '#efe0cc', fgBright: '#fff7ec', dim: '#9e856d', faint: '#5e4c3d', soft: '#dfb88c',
+    chrome: '#f27d26', chromeDim: '#874417', accent: '#f27d26', accent2: '#f7b249',
+    ok: '#78bd7d', warn: '#f7b249', err: '#e6493a', info: '#5ce1e6', cyan: '#5ce1e6', ruby: '#e8487f',
+  }, { dark: true, gradient: BLADE_RUNNER_2049_GRADIENT }),
+
+  // Blade Runner 2099 — next-era neo-noir: abyssal obsidian, holographic magenta-rose & glacial cyber-cyan.
+  makeTheme('blade-runner-2099', 'Blade Runner 2099', {
+    bg: '#07060c', bgAlt: '#0f0d18', panelBg: '#171426', line: '#2b2542',
+    fg: '#e4e2f2', fgBright: '#f8f7ff', dim: '#8781a8', faint: '#4d4866', soft: '#c9b8e8',
+    chrome: '#ff3b9a', chromeDim: '#852459', accent: '#ff3b9a', accent2: '#3df5ff',
+    ok: '#2ee89d', warn: '#ffb84d', err: '#ff3358', info: '#3df5ff', cyan: '#3df5ff', ruby: '#ff1f6b',
+  }, { dark: true, gradient: BLADE_RUNNER_2099_GRADIENT }),
 ].filter((t): t is Theme => t !== null);
 
 // ── Theme files ────────────────────────────────────────────────────────────
@@ -436,8 +463,25 @@ export function reloadThemes(): Theme[] {
   return allThemes();
 }
 
+const THEME_ALIASES: Record<string, string> = {
+  'br': 'blade-runner',
+  'br82': 'blade-runner',
+  'br1982': 'blade-runner',
+  'bladerunner': 'blade-runner',
+  'blade-runner-1982': 'blade-runner',
+  'br2049': 'blade-runner-2049',
+  '2049': 'blade-runner-2049',
+  'bladerunner-2049': 'blade-runner-2049',
+  'bladerunner2049': 'blade-runner-2049',
+  'br2099': 'blade-runner-2099',
+  '2099': 'blade-runner-2099',
+  'bladerunner-2099': 'blade-runner-2099',
+  'bladerunner2099': 'blade-runner-2099',
+};
+
 function builtinOrDiscovered(id: string): Theme | undefined {
-  const wanted = themeIdFromName(id);
+  const norm = themeIdFromName(id);
+  const wanted = THEME_ALIASES[norm] ?? norm;
   return allThemes().find(t => t.id === wanted);
 }
 

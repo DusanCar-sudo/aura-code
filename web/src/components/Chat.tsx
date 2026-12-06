@@ -67,6 +67,84 @@ function ToolCard({
   );
 }
 
+function summarizeToolEvents(tools: ToolEvent[]): {
+  label: string;
+  running: ToolEvent | undefined;
+  hasBlocked: boolean;
+  totalMs: number;
+} {
+  const running = [...tools].reverse().find((t) => !t.blocked && t.result === undefined);
+  const hasBlocked = tools.some((t) => t.blocked);
+  const totalMs = tools.reduce((acc, t) => acc + (t.elapsedMs ?? 0), 0);
+
+  const counts = new Map<string, number>();
+  for (const t of tools) counts.set(t.name, (counts.get(t.name) ?? 0) + 1);
+  const parts = Array.from(counts.entries()).map(([name, n]) => (n > 1 ? `${name} ×${n}` : name));
+
+  const label = running
+    ? `${tools.length > 1 ? `step ${tools.length} · ` : ''}${running.name}…`
+    : tools.length === 1
+    ? tools[0]!.name
+    : `${tools.length} steps · ${parts.join(', ')}`;
+
+  return { label, running, hasBlocked, totalMs };
+}
+
+function ToolActivityGroup({ tools }: { tools: ToolEvent[] }) {
+  const [expanded, setExpanded] = useState(false);
+  const { label, running, hasBlocked, totalMs } = summarizeToolEvents(tools);
+  const timeLabel = totalMs >= 1000 ? `${(totalMs / 1000).toFixed(1)}s` : totalMs > 0 ? `${Math.round(totalMs)}ms` : '';
+
+  return (
+    <div className="chat-tools-group">
+      <button
+        type="button"
+        className="chat-tools-summary"
+        onClick={() => setExpanded((v) => !v)}
+        aria-expanded={expanded}
+      >
+        <span
+          className="tools-summary-glyph"
+          style={{ color: hasBlocked ? 'var(--err)' : running ? 'var(--acc)' : 'var(--ok)' }}
+        >
+          {hasBlocked ? '⊘' : running ? '⚡' : '✓'}
+        </span>
+        <span className="tools-summary-label">{label}</span>
+        {!running && timeLabel && <span className="tools-summary-time">{timeLabel}</span>}
+        <span className="tools-summary-caret">{expanded ? '▴' : '▾'}</span>
+      </button>
+
+      {expanded && (
+        <div className="chat-tools-stack">
+          {tools.map((tool) => (
+            <ToolCard
+              key={tool.id}
+              tool={tool.name}
+              detail={
+                typeof tool.input === 'string'
+                  ? tool.input
+                  : tool.input
+                  ? JSON.stringify(tool.input)
+                  : tool.result || ''
+              }
+              status={
+                tool.blocked
+                  ? 'blocked'
+                  : tool.result !== undefined
+                  ? tool.elapsedMs
+                    ? `${Math.round(tool.elapsedMs)}ms`
+                    : 'done'
+                  : 'running...'
+              }
+              statusColor={tool.blocked ? 'var(--err)' : tool.result !== undefined ? 'var(--ok)' : 'var(--mut)'}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export interface VerifyLine {
   text: string;
   color?: string;
@@ -255,31 +333,7 @@ export function Chat({
                     <div className="bubble-author-aura">Aura</div>
 
                     {m.tools && m.tools.length > 0 && (
-                      <div className="chat-tools-stack">
-                        {m.tools.map((tool) => (
-                          <ToolCard
-                            key={tool.id}
-                            tool={tool.name}
-                            detail={
-                              typeof tool.input === 'string'
-                                ? tool.input
-                                : tool.input
-                                ? JSON.stringify(tool.input)
-                                : tool.result || ''
-                            }
-                            status={
-                              tool.blocked
-                                ? 'blocked'
-                                : tool.result !== undefined
-                                ? tool.elapsedMs
-                                  ? `${Math.round(tool.elapsedMs)}ms`
-                                  : 'done'
-                                : 'running...'
-                            }
-                            statusColor={tool.blocked ? 'var(--err)' : tool.result !== undefined ? 'var(--ok)' : 'var(--mut)'}
-                          />
-                        ))}
-                      </div>
+                      <ToolActivityGroup tools={m.tools} />
                     )}
 
                     {m.text ? (

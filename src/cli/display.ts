@@ -3,12 +3,32 @@ import type { ExecutionPlan, PlanStep } from '../orchestration/types.js';
 import { formatContextBar as formatContextBarFromHealth, formatContextDashboard } from './context-health.js';
 import { TEXT_HEX, TEXT_DIM_HEX, FAINT_HEX, TERRACOTTA_HEX, gradient, CHROME, ERR, OK, WARN } from './diamond.js';
 import { tokenHex } from './diamond.js';
+import {
+  condenseThought,
+  compactToolDetail,
+  compactErrorSnippet,
+  formatToolBatch,
+  type CompactToolEntry,
+} from './activity.js';
+
+export interface DisplayOptions {
+  /** When true, show every tool call, result preview, and full streamed narration. */
+  verbose?: boolean;
+}
 
 // The Display interface — used by the loop, easy to swap (web UI later)
 export interface Display {
   agentThinking(): void;
   streamText(text: string): void;
   streamEnd(): void;
+  /** Emit a condensed intermediate chain-of-thought line (used in compact mode before tool calls). */
+  thought?(text: string): void;
+  /** Update the live in-place thinking status with a short preview while text streams. */
+  streamThought?(text: string): void;
+  /** Toggle verbose output (full tool calls, results, and uncondensed thoughts). */
+  setVerbose?(on: boolean): void;
+  /** Whether verbose output is currently enabled. */
+  isVerbose?(): boolean;
   toolStart(name: string, id: string): void;
   toolCall(name: string, input: Record<string, unknown>): void;
   toolResult(name: string, result: string, elapsedMs: number): void;
@@ -46,20 +66,75 @@ export interface Display {
   stopThinking?(): void;
 }
 
-export function createTerminalDisplay(): Display {
+export function createTerminalDisplay(opts: DisplayOptions = {}): Display {
+  let verbose = opts.verbose ?? false;
   let inStream = false;
-  let currentTool = '';
+  let lastInline = false;
+  let toolBatch: CompactToolEntry[] = [];
+  let pendingTool: { name: string; detail: string; filePath?: string } | null = null;
+
+  const clearInline = (): void => {
+    if (lastInline && process.stdout.isTTY) {
+      process.stdout.write('\r\x1b[K');
+      lastInline = false;
+    }
+  };
+
+  const writeInline = (line: string): void => {
+    if (!process.stdout.isTTY) return;
+    process.stdout.write('\r\x1b[K' + line);
+    lastInline = true;
+  };
+
+  const flushToolBatch = (): void => {
+    if (toolBatch.length === 0) return;
+    clearInline();
+    const summaryLine = formatToolBatch(toolBatch);
+    toolBatch = [];
+    if (summaryLine) {
+      console.log('  ' + OK('✓ ') + chalk.hex(TEXT_DIM_HEX)(summaryLine));
+    }
+  };
 
   return {
+    setVerbose(on: boolean) {
+      flushToolBatch();
+      verbose = on;
+    },
+
+    isVerbose() {
+      return verbose;
+    },
+
     agentThinking() {
-      process.stdout.write(chalk.hex(FAINT_HEX)('  ◆ ') + chalk.hex(TEXT_DIM_HEX)('thinking…') + '\r');
+      writeInline(chalk.hex(FAINT_HEX)('  ◆ ') + chalk.hex(TEXT_DIM_HEX)('thinking…'));
+    },
+
+    streamThought(text: string) {
+      if (verbose) return;
+      const preview = condenseThought(text, 64);
+      if (preview) {
+        writeInline(chalk.hex(FAINT_HEX)('  ◆ ') + chalk.hex(TEXT_DIM_HEX)(preview));
+      }
+    },
+
+    thought(text: string) {
+      flushToolBatch();
+      clearInline();
+      const short = condenseThought(text, 84);
+      if (short) {
+        console.log(chalk.hex(FAINT_HEX)('  · ') + chalk.hex(TEXT_DIM_HEX)(short));
+      }
     },
 
     stopThinking() {
-      // Terminal display doesn't use a spinner — nothing to clear.
+      flushToolBatch();
+      clearInline();
     },
 
     steering(messages: string[]) {
+      flushToolBatch();
+      clearInline();
       for (const m of messages) {
         process.stdout.write('\n' + chalk.hex(TERRACOTTA_HEX)('  ↳ steering: ') + chalk.hex(TEXT_DIM_HEX)(m) + '\n');
       }
@@ -67,6 +142,8 @@ export function createTerminalDisplay(): Display {
 
     streamText(text: string) {
       if (!inStream) {
+        flushToolBatch();
+        clearInline();
         process.stdout.write('\n' + chalk.hex(TEXT_HEX)(''));
         inStream = true;
       }
@@ -81,36 +158,60 @@ export function createTerminalDisplay(): Display {
     },
 
     toolStart(name: string, _id: string) {
-      currentTool = name;
+      if (!verbose) {
+        const prefix = toolBatch.length > 0 ? `[${toolBatch.length + 1}] ` : '';
+        writeInline(chalk.hex(FAINT_HEX)(`  ⚡ ${prefix}`) + chalk.hex(TEXT_DIM_HEX)(name));
+      }
     },
 
     toolCall(name: string, input: Record<string, unknown>, model?: string, provider?: string) {
-      if (model) {
-          // Update the displayed model
-          console.log(`Model: ${model}`);
+      if (model) console.log(`Model: ${model}`);
+      if (provider) console.log(`Provider: ${provider}`);
+
+      if (!verbose) {
+        const detail = compactToolDetail(name, input, 48);
+        const filePath = typeof input.path === 'string' ? input.path : undefined;
+        pendingTool = { name, detail, filePath };
+        const prefix = toolBatch.length > 0 ? `[${toolBatch.length + 1}] ` : '';
+        const suffix = detail ? ` · ${detail}` : '';
+        writeInline(chalk.hex(FAINT_HEX)(`  ⚡ ${prefix}`) + chalk.hex(TEXT_DIM_HEX)(`${name}${suffix}`));
+        return;
       }
-      if (provider) {
-          // Update the displayed provider
-          console.log(`Provider: ${provider}`);
-      }
-      process.stdout.write('\n');
+
+      clearInline();
       const icon = toolIcon(name);
-      // Reset thinking icon after processing
-      process.stdout.write('\n');
       const label = CHROME.bold(`${icon} ${name}`);
       const detail = formatInput(name, input);
-      console.log(`  ${label}  ${chalk.hex(TEXT_DIM_HEX)(detail)}`);
+      console.log(`\n  ${label}  ${chalk.hex(TEXT_DIM_HEX)(detail)}`);
     },
 
     toolResult(name: string, result: string, elapsedMs: number) {
+      const isError = result.startsWith('Error:') || result.startsWith('Tool error');
+
+      if (!verbose) {
+        const detail = pendingTool?.name === name ? pendingTool.detail : '';
+        const filePath = pendingTool?.name === name ? pendingTool.filePath : undefined;
+        pendingTool = null;
+
+        if (isError) {
+          flushToolBatch();
+          clearInline();
+          const label = detail ? `${name}  ${detail}` : name;
+          console.log('  ' + ERR('✗ ') + CHROME.bold(label) + chalk.hex(TEXT_DIM_HEX)(` — ${compactErrorSnippet(result)}`));
+        } else {
+          toolBatch.push({ name, detail, elapsedMs, filePath });
+        }
+        return;
+      }
+
       // Cap pathological single lines (base64 blobs) — see MAX_RESULT_LINE.
       const lines = result.split('\n').map(clampLine);
+      const clampedAll = lines.join('\n');
       const preview = lines.length > 8
         ? lines.slice(0, 8).join('\n') + chalk.hex(FAINT_HEX)(`\n  ... (${lines.length - 8} more lines)`)
-        : result;
+        : clampedAll;
 
       const elapsed = chalk.hex(FAINT_HEX)(`${elapsedMs}ms`);
-      const isError = result.startsWith('Error:') || result.startsWith('Tool error');
 
       if (isError) {
         console.log('  ' + ERR('✗ ') + chalk.hex(TEXT_DIM_HEX)(preview.replace(/\n/g, '\n    ')));
@@ -118,7 +219,7 @@ export function createTerminalDisplay(): Display {
         // Show a compact preview
         const firstLine = lines[0] ?? '';
         if (lines.length <= 3) {
-          console.log('  ' + OK('✓ ') + chalk.hex(TEXT_DIM_HEX)(result));
+          console.log('  ' + OK('✓ ') + chalk.hex(TEXT_DIM_HEX)(clampedAll));
         } else {
           console.log('  ' + OK('✓ ') + chalk.hex(TEXT_DIM_HEX)(`${firstLine}`) + chalk.hex(FAINT_HEX)(` (+${lines.length - 1} lines) ${elapsed}`));
         }
@@ -126,28 +227,41 @@ export function createTerminalDisplay(): Display {
     },
 
     toolBlocked(name: string, reason: string) {
+      pendingTool = null;
+      flushToolBatch();
+      clearInline();
       console.log('  ' + WARN(`⊘ ${name} blocked: ${reason}`));
     },
 
     warning(msg: string) {
+      flushToolBatch();
+      clearInline();
       console.log('\n' + WARN(`  ⚠  ${msg}`));
     },
 
     success(msg: string) {
+      flushToolBatch();
+      clearInline();
       console.log('\n' + OK(`  ✓  ${msg}`));
     },
 
     subagentSpawned(info) {
+      flushToolBatch();
+      clearInline();
       const task = info.task.replace(/\s+/g, ' ').slice(0, 64);
       console.log('\n' + gradient('  ⛓ sub-agent spawned')
         + chalk.hex(TEXT_DIM_HEX)(` · ${info.model}${info.readonly ? ' · read-only' : ''} — ${task}`));
     },
 
     error(msg: string) {
+      flushToolBatch();
+      clearInline();
       console.error('\n' + ERR(`  ✗  ${msg}`));
     },
 
     header(title: string, subtitle?: string) {
+      flushToolBatch();
+      clearInline();
       const w = process.stdout.columns ?? 80;
       const line = '─'.repeat(Math.min(w - 4, 60));
       console.log('\n' + chalk.hex(FAINT_HEX)(line));
@@ -157,11 +271,13 @@ export function createTerminalDisplay(): Display {
     },
 
     summary(text: string, turns: number, toolCount: number) {
+      flushToolBatch();
+      clearInline();
       const w = process.stdout.columns ?? 80;
       const line = '─'.repeat(Math.min(w - 4, 60));
+      const meta = `${turns} turn${turns === 1 ? '' : 's'} · ${toolCount} tool${toolCount === 1 ? '' : 's'}`;
       console.log('\n' + chalk.hex(FAINT_HEX)(line));
-      console.log(OK.bold('  ✓ Done'));
-      console.log(chalk.hex(TEXT_DIM_HEX)(`  ${turns} turn${turns > 1 ? 's' : ''} · ${toolCount} tool call${toolCount > 1 ? 's' : ''}`));
+      console.log(OK.bold('  ✓ Done') + chalk.hex(TEXT_DIM_HEX)(`  · ${meta}`));
       if (text) {
         console.log('');
         text.split('\n').forEach(l => console.log(chalk.hex(TEXT_HEX)(`  ${l}`)));
@@ -170,28 +286,39 @@ export function createTerminalDisplay(): Display {
     },
 
     retry(info) {
+      clearInline();
       const secs = (info.delayMs / 1000).toFixed(1);
       console.log(WARN(`  ⟳ ${info.provider} retrying in ${secs}s (attempt ${info.attempt}) — ${info.reason}`));
     },
 
     failover(info) {
+      clearInline();
       console.log(WARN(`  ⤳ Failing over ${info.from} → ${info.to} (${info.reason})`));
     },
 
     circuit(info) {
+      clearInline();
       const colour = info.state === 'open' ? tokenHex('err') : info.state === 'half-open' ? tokenHex('warn') : tokenHex('ok');
       console.log(chalk.hex(colour)(`  ◯ Circuit ${info.provider}: ${info.state}`));
     },
 
     contextBar(health) {
-      console.log(formatContextBarFromHealth(health));
+      // Only print context bar per-turn in verbose mode — in compact mode it's
+      // pure terminal noise when Aura takes 6+ turns.
+      if (verbose) {
+        clearInline();
+        console.log(formatContextBarFromHealth(health));
+      }
     },
 
     contextDashboard(health) {
+      clearInline();
       console.log(formatContextDashboard(health));
     },
 
     compactionEvent(info) {
+      flushToolBatch();
+      clearInline();
       const saved = ((1 - info.afterTokens / info.beforeTokens) * 100).toFixed(0);
       console.log(WARN(`  ⚠  Context compacted: ${info.beforeTokens.toLocaleString()} → ${info.afterTokens.toLocaleString()} tokens (-${saved}%) · gen ${info.generation}`));
     },

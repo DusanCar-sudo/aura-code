@@ -41,6 +41,7 @@ export const HELP_TEXT = [
   '  /theme reset            Back to the default',
   '',
   '  /effort [level]         Reasoning effort for this model; no arg shows the current one',
+  '  /verbose [on|off]       Toggle verbose tool/thought output (default: compact)',
   '',
   '  ── Workflows ─────────────────────────────────────',
   '  /workflows              List all saved workflows',

@@ -26,7 +26,15 @@
  *  Ctrl+C  — Abort task or exit
  */
 import chalk from 'chalk';
-import type { Display } from './display.js';
+import type { Display, DisplayOptions } from './display.js';
+import {
+  condenseThought,
+  compactToolDetail,
+  compactErrorSnippet,
+  formatToolBatch,
+  truncateSingleLine,
+  type CompactToolEntry,
+} from './activity.js';
 import type { ExecutionPlan, PlanStep } from '../orchestration/types.js';
 import { formatContextBar, formatContextDashboard } from './context-health.js';
 import { gradient, gradientStopFor, TEXT, TEXT_DIM, BG_HEX, CHROME_DIM, RUBY_ACCENT, CHROME, ERR, OK, WARN } from './diamond.js';
@@ -35,7 +43,7 @@ import { PALETTE_COMMANDS, buildHelpCommands, filterCommands, renderPalette, sla
 import { renderMarkdown } from './markdown.js';
 import { readClipboardSync, readClipboardMediaSync } from '../tools/clipboard.js';
 import { tokenHex } from './diamond.js';
-import { extractAllImagePastePaths } from './image-utils.js';
+import { extractAllImagePastePaths, parseClipboardFileUris } from './image-utils.js';
 import { basename } from 'path';
 
 const ACCENT = CHROME;
@@ -382,27 +390,35 @@ let lastPromptScreenRows: number | null = null;
 
 interface ActiveTool {
   name: string;
+  detail: string;
+  stepCount: number;
   startTime: number;
   spinnerFrame: number;
   intervalHandle: ReturnType<typeof setInterval> | null;
 }
 let activeTool: ActiveTool | null = null;
 
-function startToolSpinner(name: string): void {
+function startToolSpinner(name: string, detail = '', stepCount = 0): void {
   stopToolSpinner();
-  activeTool = { name, startTime: Date.now(), spinnerFrame: 0, intervalHandle: null };
+  activeTool = { name, detail, stepCount, startTime: Date.now(), spinnerFrame: 0, intervalHandle: null };
   if (!scrollMode) {
     activeTool.intervalHandle = setInterval(() => {
       if (!activeTool || scrollMode) return;
       activeTool.spinnerFrame++;
       const spinners = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
       const s = spinners[activeTool.spinnerFrame % spinners.length];
-      const elapsed = ((Date.now() - activeTool.startTime) / 1000).toFixed(1);
+      const elapsed = `${((Date.now() - activeTool.startTime) / 1000).toFixed(1)}s`;
+      const stepPrefix = activeTool.stepCount > 1 ? `[${activeTool.stepCount}] ` : '';
+      const head = `  ${s} ${stepPrefix}${activeTool.name}`;
+      const maxDetail = Math.max(0, cols() - head.length - elapsed.length - 8);
+      const tail = activeTool.detail && maxDetail >= 8
+        ? ` · ${truncateSingleLine(activeTool.detail, maxDetail)}`
+        : '';
       // Preserve the active output/input cursor while painting status text.
       saveCursor();
       cursorCol(1);
       clearEol();
-      rawWrite(ACCENT(`  ${s} ${activeTool.name}`) + TEXT_DIM(`  ${elapsed}s`));
+      rawWrite(ACCENT(head) + TEXT_DIM(`${tail}  ${elapsed}`));
       restoreCursor();
     }, 100);
   }
@@ -936,7 +952,7 @@ function viewHeight(): number {
 }
 
 function maxScrollOffset(): number {
-  return Math.max(0, scrollBuffer.length - viewHeight());
+  return Math.max(0, liveScrollLines().length - viewHeight());
 }
 
 function renderScrollView(): void {
@@ -1090,7 +1106,42 @@ function selectionText(): string | null {
   return text.trim() ? text : null;
 }
 
+// ── Drag-selection edge auto-scroll ─────────────────────────────────────────
+let selDragRow = 0;
+let selDragCol = 0;
+let selAutoTimer: ReturnType<typeof setInterval> | null = null;
+const SEL_AUTOSCROLL_MS = 45;
+
+function stopSelAutoScroll(): void {
+  if (selAutoTimer) { clearInterval(selAutoTimer); selAutoTimer = null; }
+}
+
+function startSelAutoScroll(): void {
+  if (selAutoTimer) return;
+  selAutoTimer = setInterval(() => {
+    if (!selecting || !scrollMode) { stopSelAutoScroll(); return; }
+    selAutoScrollStep();
+  }, SEL_AUTOSCROLL_MS);
+  selAutoTimer.unref?.();
+}
+
+/** One scroll tick toward the edge the pointer is past, then re-aim the head. */
+function selAutoScrollStep(): void {
+  const sr = screenRows();
+  const top = contentTopRow(sr);
+  const vh = viewHeight();
+  if (selDragRow <= top && scrollOffset < maxScrollOffset()) {
+    scrollOffset += 1;
+  } else if (selDragRow >= top + vh - 1 && scrollOffset > 0) {
+    scrollOffset -= 1;
+  }
+  const idx = rowToLineIndex(Math.min(Math.max(selDragRow, top), top + vh - 1));
+  if (idx !== null) selHead = { line: idx, col: selDragCol };
+  renderScrollView();
+}
+
 function clearSelection(): void {
+  stopSelAutoScroll();
   selecting = false;
   selAnchor = null;
   selHead = null;
@@ -1217,21 +1268,19 @@ function handleMouse(button: number, col: number, row: number, pressed: boolean)
     const sr = screenRows();
     const top = contentTopRow(sr);
     const vh = viewHeight();
-    // Edge auto-scroll — the whole point of the feature. Dragging at or past
-    // the first/last content row moves the window a line at a time, which is
-    // slow enough to stay controllable and fast enough to cross a long answer.
-    if (row <= top && scrollOffset < maxScrollOffset()) {
-      scrollOffset += 1;
-    } else if (row >= top + vh - 1 && scrollOffset > 0) {
-      scrollOffset -= 1;
-    }
-    const idx = rowToLineIndex(Math.min(Math.max(row, top), top + vh - 1));
-    if (idx !== null) selHead = { line: idx, col: Math.max(0, col - 1) };
-    renderScrollView();
+    selDragRow = row;
+    selDragCol = Math.max(0, col - 1);
+    // Edge auto-scroll: terminals only report motion when the pointer moves, so
+    // a held drag at the edge would stall. A timer keeps scrolling (and
+    // extending the selection) for as long as the pointer rests past the edge.
+    const atEdge = row <= top || row >= top + vh - 1;
+    if (atEdge) startSelAutoScroll(); else stopSelAutoScroll();
+    selAutoScrollStep();
     return;
   }
 
   if (!pressed && selecting) {
+    stopSelAutoScroll();
     selecting = false;
     copySelection();
     renderScrollView();
@@ -1425,6 +1474,7 @@ function commitImageAttachment(imagePaths: string[], trailingPaths: string[] = [
 function commitPaste(raw: string): void {
   const text = raw.replace(/\r\n?/g, '\n');
   if (!text) return;
+  if (scrollMode) exitScrollMode();
   if (overlay !== 'none') {
     overlayQuery += text.replace(/\n/g, ' ');
     overlaySelected = 0;
@@ -1436,9 +1486,13 @@ function commitPaste(raw: string): void {
     commitImageAttachment(detected.imagePaths, detected.otherPaths);
     return;
   }
+  const uriPaths = parseClipboardFileUris(text);
+  const normalized = uriPaths.length > 0 ? uriPaths.join(' ') : text;
+  const looksLikePath = !normalized.includes('\n')
+    && (/^(?:['"]?(?:\/|~\/|\.\.?\/|[A-Za-z]:[\\/]))/.test(normalized.trim()) || uriPaths.length > 0);
   let insert: string;
-  if (!text.includes('\n') && text.length <= PASTE_INLINE_MAX) {
-    insert = text;
+  if ((!normalized.includes('\n') && normalized.length <= PASTE_INLINE_MAX) || looksLikePath) {
+    insert = normalized;
   } else {
     pasteCounter++;
     pastes.set(pasteCounter, text);
@@ -1448,6 +1502,7 @@ function commitPaste(raw: string): void {
 }
 
 export function askConfirm(message: string): Promise<boolean> {
+  stopToolSpinner();
   return new Promise(resolve => {
     writeOutput(WARN(`  ⚠  ${message} [y/N]`));
     pendingConfirm = (answer: string) => {
@@ -1458,6 +1513,7 @@ export function askConfirm(message: string): Promise<boolean> {
 }
 
 export function askInput(prompt: string): Promise<string> {
+  stopToolSpinner();
   return new Promise(resolve => {
     if (fullscreenPrompt) {
       // In fullscreen mode, write prompt directly and use raw readline-style input
@@ -1838,6 +1894,16 @@ function rawHandler(data: string): void {
       pasteAccum = '';
       continue;
     }
+    if (stdinBuffer.length >= 4 && !stdinBuffer.includes('\x1b')) {
+      const dropped = extractAllImagePastePaths(stdinBuffer);
+      const uris = dropped ? null : parseClipboardFileUris(stdinBuffer);
+      if (dropped || (uris && uris.length > 0)) {
+        const payload = stdinBuffer;
+        stdinBuffer = '';
+        commitPaste(payload);
+        return;
+      }
+    }
     let i = 0;
     let enteredPaste = false;
     while (i < stdinBuffer.length) {
@@ -2090,15 +2156,50 @@ function sep(): string {
   return gradient('─'.repeat(Math.max(10, cols() - MARGIN)));
 }
 
-export function createTuiDisplay(): Display {
+export function createTuiDisplay(opts: DisplayOptions = {}): Display {
+  let verbose = opts.verbose ?? false;
   let inStream = false;
   let thinkingFrame = 0;
+  let thinkingPreview = '';
   let thinkingInterval: ReturnType<typeof setInterval> | null = null;
+  let toolBatch: CompactToolEntry[] = [];
+  let pendingTool: { name: string; detail: string; filePath?: string } | null = null;
+
+  const stopThinkingTimer = (): void => {
+    if (thinkingInterval) { clearInterval(thinkingInterval); thinkingInterval = null; }
+    thinkingPreview = '';
+    if (!scrollMode) {
+      saveCursor();
+      cursorCol(1);
+      clearEol();
+      restoreCursor();
+    }
+  };
+
+  const flushToolBatch = (): void => {
+    if (toolBatch.length === 0) return;
+    stopToolSpinner();
+    const summaryLine = formatToolBatch(toolBatch);
+    toolBatch = [];
+    if (summaryLine) {
+      writeOutput('  ' + OK('✓ ') + TEXT_DIM(summaryLine));
+    }
+  };
 
   return {
+    setVerbose(on: boolean) {
+      flushToolBatch();
+      verbose = on;
+    },
+
+    isVerbose() {
+      return verbose;
+    },
+
     agentThinking() {
       if (scrollMode) return;
       if (thinkingInterval) clearInterval(thinkingInterval);
+      thinkingPreview = '';
       const startedAt = Date.now();
       const rainbow = ['#ff5f87', '#ff875f', '#ffaf00', '#d7ff00', '#00ff87', '#00d7ff', '#5fafff', '#af87ff'];
       const levels = ['▫', '▪', '▢', '▣', '■'];
@@ -2114,25 +2215,43 @@ export function createTuiDisplay(): Display {
         }).join(' ');
         const dots = '.'.repeat((Math.floor(f / 4) % 3) + 1).padEnd(3, ' ');
         const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+        const maxLabel = Math.max(16, cols() - 24);
+        const label = thinkingPreview
+          ? `${truncateSingleLine(thinkingPreview, maxLabel)} ${elapsedSec}s`
+          : `thinking${dots} ${elapsedSec}s`;
         saveCursor();
         cursorCol(1);
         clearEol();
-        rawWrite(`  ${bar} ${TEXT_DIM(`thinking${dots} ${elapsedSec}s`)}`);
+        rawWrite(`  ${bar} ${TEXT_DIM(label)}`);
         restoreCursor();
       }, 70);
     },
 
-    stopThinking() {
-      if (thinkingInterval) { clearInterval(thinkingInterval); thinkingInterval = null; }
-      if (!scrollMode) {
-        saveCursor();
-        cursorCol(1);
-        clearEol();
-        restoreCursor();
+    streamThought(text: string) {
+      if (verbose) return;
+      const maxLen = Math.max(24, Math.min(60, cols() - 28));
+      const preview = condenseThought(text, maxLen);
+      if (preview) thinkingPreview = preview;
+    },
+
+    thought(text: string) {
+      stopThinkingTimer();
+      flushToolBatch();
+      const maxLen = Math.max(40, Math.min(88, cols() - 8));
+      const short = condenseThought(text, maxLen);
+      if (short) {
+        writeOutput(TEXT_DIM(`  · ${short}`));
       }
     },
 
+    stopThinking() {
+      stopThinkingTimer();
+      stopToolSpinner();
+      flushToolBatch();
+    },
+
     steering(messages: string[]) {
+      flushToolBatch();
       // The line was already echoed as "queued" when it was typed; this is the
       // moment it actually reaches the model, which is the part worth marking.
       for (const m of messages) {
@@ -2142,8 +2261,9 @@ export function createTuiDisplay(): Display {
 
     toolStart(name: string) {
       if (thinkingInterval) { clearInterval(thinkingInterval); thinkingInterval = null; }
+      thinkingPreview = '';
       stopToolSpinner();
-      startToolSpinner(name);
+      startToolSpinner(name, '', !verbose ? toolBatch.length + 1 : 0);
     },
 
     streamText(text: string) {
@@ -2151,6 +2271,8 @@ export function createTuiDisplay(): Display {
         inStream = true;
         stopToolSpinner();
         if (thinkingInterval) { clearInterval(thinkingInterval); thinkingInterval = null; }
+        thinkingPreview = '';
+        flushToolBatch();
         if (!scrollMode) {
           cursorCol(1);
           clearEol();
@@ -2172,6 +2294,16 @@ export function createTuiDisplay(): Display {
     },
 
     toolCall(name: string, input: Record<string, unknown>) {
+      if (!verbose) {
+        if (thinkingInterval) { clearInterval(thinkingInterval); thinkingInterval = null; }
+        thinkingPreview = '';
+        const detail = compactToolDetail(name, input, Math.max(24, Math.min(48, cols() - 28)));
+        const filePath = typeof input.path === 'string' ? input.path : undefined;
+        pendingTool = { name, detail, filePath };
+        startToolSpinner(name, detail, toolBatch.length + 1);
+        return;
+      }
+
       stopToolSpinner();
       const icon = toolIcon(name);
       const label = CHROME.bold(`${icon} ${name}`);
@@ -2181,20 +2313,37 @@ export function createTuiDisplay(): Display {
 
     toolResult(name: string, result: string, elapsedMs: number) {
       stopToolSpinner();
+      const isError = result.startsWith('Error:') || result.startsWith('Tool error');
+
+      if (!verbose) {
+        const detail = pendingTool?.name === name ? pendingTool.detail : '';
+        const filePath = pendingTool?.name === name ? pendingTool.filePath : undefined;
+        pendingTool = null;
+
+        if (isError) {
+          flushToolBatch();
+          const label = detail ? `${name}  ${detail}` : name;
+          writeOutput('  ' + ERR('✗ ') + CHROME.bold(label) + TEXT_DIM(` — ${compactErrorSnippet(result)}`));
+        } else {
+          toolBatch.push({ name, detail, elapsedMs, filePath });
+        }
+        return;
+      }
+
       // Base64 blobs and friends arrive as one gigantic line; cap any single
       // line so a tool result can never wallpaper the screen.
       const lines = result.split('\n').map(clampLine);
+      const clampedAll = lines.join('\n');
       const preview = lines.length > 8
         ? lines.slice(0, 8).join('\n') + TEXT_DIM(`\n  ... (${lines.length - 8} more lines)`)
-        : result;
+        : clampedAll;
       const elapsed = TEXT_DIM(`${elapsedMs}ms`);
-      const isError = result.startsWith('Error:') || result.startsWith('Tool error');
       if (isError) {
         writeOutput('  ' + ERR('✗ ') + TEXT_DIM(preview.replace(/\n/g, '\n    ')));
       } else {
         const fl = lines[0] ?? '';
         if (lines.length <= 3) {
-          writeOutput('  ' + OK('✓ ') + TEXT_DIM(result));
+          writeOutput('  ' + OK('✓ ') + TEXT_DIM(clampedAll));
         } else {
           writeOutput('  ' + OK('✓ ') + TEXT_DIM(`${fl}`) + TEXT_DIM(` (+${lines.length - 1} lines) ${elapsed}`));
         }
@@ -2202,29 +2351,36 @@ export function createTuiDisplay(): Display {
     },
 
     toolBlocked(name: string, reason: string) {
+      pendingTool = null;
       stopToolSpinner();
+      flushToolBatch();
       writeOutput('  ' + WARN(`⊘ ${name} blocked: ${reason}`));
     },
 
     warning(msg: string) {
+      flushToolBatch();
       writeOutput('\n' + WARN(`  ⚠  ${msg}`));
     },
 
     success(msg: string) {
+      flushToolBatch();
       writeOutput('\n' + OK(`  ✓  ${msg}`));
     },
 
     subagentSpawned(info) {
+      flushToolBatch();
       const task = info.task.replace(/\s+/g, ' ').slice(0, 64);
       writeOutput('\n' + gradient('  ⛓ sub-agent spawned')
         + TEXT_DIM(` · ${info.model}${info.readonly ? ' · read-only' : ''} — ${task}`));
     },
 
     error(msg: string) {
+      flushToolBatch();
       writeOutput('\n' + ERR(`  ✗  ${msg}`));
     },
 
     header(title: string, subtitle?: string) {
+      flushToolBatch();
       const l = sep();
       writeOutput('\n' + l);
       writeOutput(CHROME.bold(`  ${title}`));
@@ -2233,10 +2389,13 @@ export function createTuiDisplay(): Display {
     },
 
     summary(text: string, turns: number, toolCount: number) {
+      stopThinkingTimer();
+      stopToolSpinner();
+      flushToolBatch();
       const l = sep();
+      const meta = `${turns} turn${turns === 1 ? '' : 's'} · ${toolCount} tool${toolCount === 1 ? '' : 's'}`;
       writeOutput('\n' + l);
-      writeOutput(OK.bold('  ✓ Done'));
-      writeOutput(TEXT_DIM(`  ${turns} turn${turns > 1 ? 's' : ''} · ${toolCount} tool call${toolCount > 1 ? 's' : ''}`));
+      writeOutput(OK.bold('  ✓ Done') + TEXT_DIM(`  · ${meta}`));
       if (text) {
         const mdLines = renderMarkdown(text);
         writeOutput('');
@@ -2246,6 +2405,7 @@ export function createTuiDisplay(): Display {
     },
 
     showPlan(plan: ExecutionPlan) {
+      flushToolBatch();
       const l = sep();
       const idxMap = new Map<string, number>(plan.steps.map((s, i) => [s.id, i + 1]));
       writeOutput('\n' + l);
@@ -2265,12 +2425,14 @@ export function createTuiDisplay(): Display {
     },
 
     stepStarted(step: PlanStep) {
+      flushToolBatch();
       const spec = WARN.bold(`[${step.specialist}]`);
       const task = TEXT_DIM(step.task.length > 70 ? step.task.slice(0, 67) + '…' : step.task);
       writeOutput('\n' + WARN('  →') + ` ${spec} ${task}`);
     },
 
     stepCompleted(step: PlanStep, _result: string) {
+      flushToolBatch();
       const spec = OK.bold(`[${step.specialist}]`);
       const ms   = step.durationMs != null ? `${step.durationMs}ms` : '?ms';
       writeOutput(OK('  ✓') + ` ${spec} ${TEXT_DIM(`done (${ms})`)}`);
@@ -2299,6 +2461,7 @@ export function createTuiDisplay(): Display {
     },
 
     compactionEvent(info) {
+      flushToolBatch();
       const saved = ((1 - info.afterTokens / info.beforeTokens) * 100).toFixed(0);
       writeOutput(WARN(`  ⚠  Context compacted: ${info.beforeTokens.toLocaleString()} → ${info.afterTokens.toLocaleString()} tokens (-${saved}%) · gen ${info.generation}`));
     },

@@ -1113,10 +1113,13 @@ export function SettingsPanel({
                   <select
                     className="form-select"
                     value={settings.theme}
-                    onChange={(e) => onChange({ theme: e.target.value as 'dark' | 'light' })}
+                    onChange={(e) => onChange({ theme: e.target.value as S['theme'] })}
                   >
-                    <option value="dark">Dark (Default obsidian)</option>
-                    <option value="light">Light</option>
+                    <option value="dark">Dark (Default Nature)</option>
+                    <option value="light">Light (Nature Cream)</option>
+                    <option value="blade-runner">Blade Runner (1982 · LA Rain Noir)</option>
+                    <option value="blade-runner-2049">Blade Runner 2049 (Vegas Amber)</option>
+                    <option value="blade-runner-2099">Blade Runner 2099 (Neon Rose &amp; Ice)</option>
                   </select>
                 </div>
 

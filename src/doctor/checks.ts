@@ -9,6 +9,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { execSync } from 'child_process';
 import { isNativeWindows, isWSL } from '../util/platform.js';
+import { getApiKey } from '../util/env.js';
 import type { Finding, Category } from './types.js';
 import { DEFAULT_ARCHIMEDES_CONFIG } from '../archimedes/types.js';
 import { getCompetenceReport } from '../archimedes/competence.js';
@@ -416,8 +417,8 @@ export function checkEnv(root: string): Finding[] {
   // (:research, :ecclesia, :designx) degrades. Worth surfacing here because the
   // symptom at the call site — searches that return nothing — reads as "the
   // topic is obscure" rather than "the tool is down".
-  if (process.env.BRAVE_API_KEY || process.env.BRAVE_SEARCH_API_KEY || process.env.TAVILY_API_KEY) {
-    const which = process.env.BRAVE_API_KEY || process.env.BRAVE_SEARCH_API_KEY ? 'Brave' : 'Tavily';
+  if (getApiKey('BRAVE_API_KEY', 'BRAVE_SEARCH_API_KEY') || getApiKey('TAVILY_API_KEY')) {
+    const which = getApiKey('BRAVE_API_KEY', 'BRAVE_SEARCH_API_KEY') ? 'Brave' : 'Tavily';
     out.push({
       category: 'env', name: 'web search',
       severity: 'ok',
@@ -445,7 +446,7 @@ export function checkEnv(root: string): Finding[] {
   const set: string[] = [];
   const unset: string[] = [];
   for (const v of knownEnvVars) {
-    if (process.env[v]) set.push(v);
+    if (getApiKey(v)) set.push(v);
     else unset.push(v);
   }
 
@@ -459,7 +460,7 @@ export function checkEnv(root: string): Finding[] {
   // Cross-check: .aura.json providers whose keys are unset
   if (aura?.providers) {
     for (const prov of aura.providers) {
-      if (prov.apiKeyEnv && !process.env[prov.apiKeyEnv]) {
+      if (prov.apiKeyEnv && !getApiKey(prov.apiKeyEnv)) {
         out.push({
           category: 'env', name: `provider:${prov.name ?? prov.apiKeyEnv}`,
           severity: 'warn',

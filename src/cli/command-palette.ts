@@ -119,6 +119,8 @@ export const PALETTE_COMMANDS: PaletteCommand[] = [
   { id: '/doctor', label: 'Doctor', description: 'Run health checks', category: 'System' },
   { id: '/theme', label: 'Theme', description: 'Wear one of the Aura adOS palettes', category: 'System' },
   { id: '/theme sync', label: 'Theme: follow adOS', description: 'Wear the theme the OS is wearing', category: 'System' },
+  { id: '/theme reset', label: 'Theme: reset', description: 'Restore the default palette', category: 'System' },
+  { id: '/verbose', label: 'Toggle verbose output', description: 'Show/hide full tool calls and thoughts (default: compact)', category: 'System' },
   { id: '/compact', label: 'Force compact', description: 'Manual context compaction (alias: /compress)', category: 'System' },
   { id: '/compress', label: 'Force compress', description: 'Manual context compaction (alias: /compact)', category: 'System' },
   { id: '/quit', label: 'Quit', description: 'Exit Aura (aliases: /q, /exit)', category: 'System' },

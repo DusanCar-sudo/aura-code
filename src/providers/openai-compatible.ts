@@ -111,7 +111,10 @@ export class OpenAICompatibleProvider implements LLMProvider {
       baseURL: config.baseUrl ?? resolveBaseUrl(config),
       defaultHeaders: {
         'HTTP-Referer': 'https://github.com/DusanCar-sudo/aura-code',
-        'X-Title': 'Aura CLI'
+        'X-Title': 'Aura CLI',
+        ...(/opencode\.ai\/zen\/go/i.test(config.baseUrl ?? resolveBaseUrl(config) ?? "")
+          ? { 'x-opencode-session': process.env.AURA_SESSION_ID || `aura-${process.pid}-${Date.now().toString(36)}` }
+          : {}),
       },
     });
   }

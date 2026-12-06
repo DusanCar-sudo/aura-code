@@ -45,6 +45,13 @@ function listProviders(): ApiProvider[] {
       name: 'GLM-ASR',
     });
   }
+  if (process.env.ELEVENLABS_API_KEY) {
+    providers.push({
+      key: process.env.ELEVENLABS_API_KEY,
+      baseURL: 'https://api.elevenlabs.io/v1',
+      name: 'ElevenLabs',
+    });
+  }
   if (process.env.XIAOMI_API_KEY) {
     const key = process.env.XIAOMI_API_KEY;
     const baseURL = key.startsWith('tp-')
@@ -139,6 +146,21 @@ function pressEnter(isWayland: boolean): void {
  * character, not paste, so a paste keystroke never lands in a CLI prompt.
  * With { submit: true }, presses Enter afterward to send the prompt.
  */
+/** On Sway/wlroots, detect whether the focused window is an XWayland client
+ *  (wtype silently drops keystrokes on XWayland windows; xdotool handles them). */
+function focusedWindowIsXwayland(): boolean {
+  if (!process.env.SWAYSOCK && !process.env.WAYLAND_DISPLAY) return false;
+  try {
+    const out = execSync(
+      'swaymsg -t get_tree 2>/dev/null | jq -r ".. | objects | select(.focused? == true) | .shell // empty" | head -n1',
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1500 },
+    ).trim();
+    return out === 'xwayland';
+  } catch {
+    return false;
+  }
+}
+
 export async function injectText(text: string, opts: InjectOptions = {}): Promise<void> {
   try { await copyToClipboard(text); } catch { /* typing is the main path */ }
 
@@ -146,7 +168,7 @@ export async function injectText(text: string, opts: InjectOptions = {}): Promis
   const typed = text.replace(/\s*\n\s*/g, ' ').trim();
   if (!typed) return;
 
-  const isWayland = !!process.env.WAYLAND_DISPLAY;
+  const isWayland = !!process.env.WAYLAND_DISPLAY && !focusedWindowIsXwayland();
   if (isWayland) {
     let injected = false;
     try {
@@ -299,6 +321,26 @@ async function transcribeWith(api: ApiProvider, wavPath: string, printName: bool
     const sizeKb = (fs.statSync(wavPath).size / 1024).toFixed(1);
     console.log(CHROME_DIM('\n  Audio: ' + sizeKb + ' KB  (' + api.name + ')'));
     console.log(CHROME('  Transcribing\u2026\n'));
+  }
+
+  if (api.name === 'ElevenLabs') {
+    const form = new FormData();
+    form.append('model_id', process.env.ELEVENLABS_STT_MODEL || 'scribe_v1');
+    form.append('file', new Blob([fs.readFileSync(wavPath)], { type: 'audio/wav' }), 'recording.wav');
+    const resp = await fetch(`${api.baseURL}/speech-to-text`, {
+      method: 'POST',
+      headers: { 'xi-api-key': api.key },
+      body: form,
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => '');
+      const err: any = new Error(`ElevenLabs STT HTTP ${resp.status}: ${body.slice(0, 200)}`);
+      err.status = resp.status;
+      throw err;
+    }
+    const data = (await resp.json()) as { text?: string };
+    return (data.text ?? '').trim();
   }
 
   if (api.name === 'Xiaomi MiMo') {
@@ -690,13 +732,94 @@ export async function toggleDictation(opts: ToggleOptions = {}): Promise<void> {
   notify('🎤 dic', 'Recording… (press again to send)');
   console.log(OK('  🎤  Recording — press the hotkey again to stop & send.\n'));
 }
-// ─── TTS: text-to-speech via MiMo TTS ─────────────────────────────────────
+// ─── TTS: ElevenLabs Flash v2.5 first (lowest latency), MiMo TTS fallback ───
+
+const PERSONA_ELEVENLABS_VOICES: Record<string, string> = {
+  negotiator: 'CwhRBWXzGAHq8TQ4Fs17', // Roger
+  invoice: 'EXAVITQu4vr4xnSDxMaL',    // Sarah
+  ar: 'EXAVITQu4vr4xnSDxMaL',         // Sarah
+  sales: 'JBFqnCBsd6RMkjVDRZzb',      // George
+  receptionist: 'Xb7hH8MSUJpSbSDYk0k2' // Alice
+};
+
+function resolveElevenLabsVoiceId(voice?: string): string {
+  const v = (voice || '').trim();
+  if (!v) return process.env.ELEVENLABS_VOICE_ID || PERSONA_ELEVENLABS_VOICES.negotiator;
+  const alias = PERSONA_ELEVENLABS_VOICES[v.toLowerCase()];
+  if (alias) return alias;
+  if (v.length >= 15 && !v.startsWith('mimo_')) return v;
+  return process.env.ELEVENLABS_VOICE_ID || PERSONA_ELEVENLABS_VOICES.negotiator;
+}
+
+async function synthesizeElevenLabsFlash(text: string, voice?: string): Promise<Buffer> {
+  const apiKey = process.env.ELEVENLABS_API_KEY;
+  if (!apiKey) throw new Error('ELEVENLABS_API_KEY not set');
+  const voiceId = resolveElevenLabsVoiceId(voice);
+  const modelId = process.env.ELEVENLABS_TTS_MODEL || 'eleven_flash_v2_5';
+  const url = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}/stream?optimize_streaming_latency=4&output_format=mp3_44100_128`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'xi-api-key': apiKey,
+      'Content-Type': 'application/json',
+      Accept: 'audio/mpeg',
+    },
+    body: JSON.stringify({
+      text,
+      model_id: modelId,
+      voice_settings: { stability: 0.45, similarity_boost: 0.78, style: 0.15, use_speaker_boost: true },
+    }),
+  });
+  if (!resp.ok) {
+    throw new Error(`ElevenLabs Flash ${resp.status}: ${(await resp.text()).slice(0, 180)}`);
+  }
+  return Buffer.from(await resp.arrayBuffer());
+}
+
+async function playMp3(mp3Buffer: Buffer): Promise<void> {
+  const tmpFile = path.join(os.tmpdir(), `aura-tts-${Date.now()}.mp3`);
+  fs.writeFileSync(tmpFile, mp3Buffer);
+  try {
+    try {
+      execSync(`ffplay -nodisp -autoexit -loglevel quiet "${tmpFile}"`, { stdio: 'ignore' });
+      return;
+    } catch {}
+    try {
+      execSync(`mpv --no-video --really-quiet "${tmpFile}"`, { stdio: 'ignore' });
+      return;
+    } catch {}
+    const wavFile = tmpFile.replace(/\.mp3$/, '.wav');
+    execSync(`ffmpeg -y -loglevel error -i "${tmpFile}" "${wavFile}"`, { stdio: 'ignore' });
+    try {
+      await playWav(fs.readFileSync(wavFile));
+    } finally {
+      try { fs.unlinkSync(wavFile); } catch {}
+    }
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch {}
+  }
+}
 
 export async function speakText(text: string, voice?: string): Promise<void> {
+  // 1. Fastest path: ElevenLabs Flash v2.5 (~130-180ms TTFA)
+  if (process.env.ELEVENLABS_API_KEY) {
+    try {
+      const voiceId = resolveElevenLabsVoiceId(voice);
+      console.log(CHROME(`  Generating speech via ElevenLabs Flash v2.5 (voice: ${voice || voiceId})...\n`));
+      const mp3Buffer = await synthesizeElevenLabsFlash(text, voice);
+      console.log(CHROME_DIM('  Playing... (' + (mp3Buffer.length / 1024).toFixed(0) + ' KB)\n'));
+      await playMp3(mp3Buffer);
+      return;
+    } catch (err) {
+      console.error(CHROME_DIM('  ElevenLabs Flash failed, falling back to MiMo TTS: ' + String(err)));
+    }
+  }
+
+  // 2. Fallback: MiMo TTS
   const apiKey = process.env.XIAOMI_API_KEY;
   if (!apiKey) {
     console.error(ERR(
-      '\n  XIAOMI_API_KEY required for MiMo TTS.\n',
+      '\n  ELEVENLABS_API_KEY or XIAOMI_API_KEY required for TTS.\n',
     ));
     process.exit(1);
   }
@@ -742,13 +865,19 @@ export async function speakText(text: string, voice?: string): Promise<void> {
 }
 
 /**
- * Synthesize speech and return the WAV bytes (no playback, no process.exit).
- * For programmatic callers like the Telegram bot that need the audio buffer
- * to send as a voice message. Throws on failure rather than exiting.
+ * Synthesize speech and return the audio bytes (no playback, no process.exit).
+ * Prefers ElevenLabs Flash v2.5 when configured, with MiMo TTS fallback.
  */
 export async function synthesizeSpeech(text: string, voice?: string): Promise<Buffer> {
+  if (process.env.ELEVENLABS_API_KEY) {
+    try {
+      return await synthesizeElevenLabsFlash(text, voice);
+    } catch {
+      // fall through to MiMo TTS
+    }
+  }
   const apiKey = process.env.XIAOMI_API_KEY;
-  if (!apiKey) throw new Error('XIAOMI_API_KEY required for MiMo TTS');
+  if (!apiKey) throw new Error('ELEVENLABS_API_KEY or XIAOMI_API_KEY required for TTS');
   const baseURL = apiKey.startsWith('tp-')
     ? (process.env.XIAOMI_BASE_URL || 'https://token-plan-sgp.xiaomimimo.com/v1')
     : MIMO_BASE;

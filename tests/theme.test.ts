@@ -11,7 +11,6 @@ import {
   THEME_TOKENS, allThemes, auraThemeFile, configuredThemeId, currentTheme,
   DEFAULT_THEME_ID, expandTokens, mixHex, onThemeChange, parseThemeFile,
   reloadThemes, resetThemeState, saveThemeChoice, setTheme, adOSThemeId, themeById,
-  reloadThemes, resetThemeState, saveThemeChoice, setTheme, themeById,
 } from '../src/cli/theme.js';
 import { handleThemeCommand } from '../src/cli/repl-theme-commands.js';
 
@@ -120,7 +119,10 @@ describe('the installed themes', () => {
   it('ships the themes adOS ships, plus the TUI default', () => {
     const themes = allThemes();
     const ids = themes.map(t => t.id);
-    for (const id of [DEFAULT_THEME_ID, 'gruvbox', 'nord', 'tokyo-night', 'paper', 'mono', 'purplerain']) {
+    for (const id of [
+      DEFAULT_THEME_ID, 'gruvbox', 'nord', 'tokyo-night', 'paper', 'mono', 'purplerain',
+      'blade-runner', 'blade-runner-2049', 'blade-runner-2099',
+    ]) {
       expect(ids, id).toContain(id);
     }
     for (const t of themes) {
@@ -219,6 +221,31 @@ describe('the :theme command', () => {
     } finally {
       process.env.HOME = realHome;
     }
+  });
+
+  it('ships all three Blade Runner themes and resolves their shorthand aliases', () => {
+    const br = themeById('blade-runner');
+    const br49 = themeById('blade-runner-2049');
+    const br99 = themeById('blade-runner-2099');
+    expect(br?.name).toBe('Blade Runner');
+    expect(br49?.name).toBe('Blade Runner 2049');
+    expect(br99?.name).toBe('Blade Runner 2099');
+    expect(br?.dark).toBe(true);
+    expect(br49?.dark).toBe(true);
+    expect(br99?.dark).toBe(true);
+    // Distinct palettes across the trilogy
+    expect(new Set([br?.tokens.chrome, br49?.tokens.chrome, br99?.tokens.chrome]).size).toBe(3);
+
+    expect(themeById('br')?.id).toBe('blade-runner');
+    expect(themeById('br1982')?.id).toBe('blade-runner');
+    expect(themeById('bladerunner')?.id).toBe('blade-runner');
+    expect(themeById('br2049')?.id).toBe('blade-runner-2049');
+    expect(themeById('2049')?.id).toBe('blade-runner-2049');
+    expect(themeById('br2099')?.id).toBe('blade-runner-2099');
+    expect(themeById('2099')?.id).toBe('blade-runner-2099');
+
+    expect(handleThemeCommand(':theme br2049')).toEqual({ handled: true });
+    expect(currentTheme().id).toBe('blade-runner-2049');
   });
 
   it('resets to the default', () => {

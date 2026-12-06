@@ -191,7 +191,7 @@ const KNOWN_FLAGS = new Set([
   'help', 'h', 'version', 'v', 'auto', 'readonly', 'models', 'no-session', 'no-setup', 'reset-setup',
   'orchestrate', 'plan', 'architect', 'list-sessions', 'new-session', 'verify', 'analyze', 'workflows',
   'propose-harness', 'blueprints', 'moa', 'doctor', 'gazelle', 'web', 'computer', 'sandboxed',
-  'allow-plugin-install', 'allow-api-keys', 'no-api-keys',
+  'allow-plugin-install', 'allow-api-keys', 'no-api-keys', 'verbose',
   // consumed in serve/device/web branches
   'lan', 'tailscale', 'port', 'p', 'web', 'remote', 'includes', 'interactive', 'speak',
   // read straight off process.argv in the branches below, never declared to minimist
@@ -200,7 +200,7 @@ const KNOWN_FLAGS = new Set([
 
 const argv = minimist(process.argv.slice(2), {
   string:  ['model', 'm', 'api-key', 'base-url', 'effort', 'mode', 'cwd', 'rate-limit-rpm', 'rate-limit-tpm', 'max-retries', 'max-verify-retries', 'max-turns', 'fallback', 'resume', 'chat-id', 'profile', 'test-command', 'workflow', 'resume-workflow', 'workflow-name', 'apply-harness', 'blueprint', 'build', 'image'],
-  boolean: ['help', 'h', 'version', 'v', 'auto', 'readonly', 'models', 'no-session', 'no-setup', 'reset-setup', 'orchestrate', 'plan', 'architect', 'list-sessions', 'new-session', 'verify', 'analyze', 'workflows', 'propose-harness', 'blueprints', 'moa', 'doctor', 'gazelle', 'web', 'computer', 'sandboxed', 'allow-plugin-install', 'allow-api-keys', 'no-api-keys'],
+  boolean: ['help', 'h', 'version', 'v', 'auto', 'readonly', 'models', 'no-session', 'no-setup', 'reset-setup', 'orchestrate', 'plan', 'architect', 'list-sessions', 'new-session', 'verify', 'analyze', 'workflows', 'propose-harness', 'blueprints', 'moa', 'doctor', 'gazelle', 'web', 'computer', 'sandboxed', 'allow-plugin-install', 'allow-api-keys', 'no-api-keys', 'verbose'],
   alias:   { m: 'model', h: 'help', v: 'version' },
   default: {
     model: process.env.AURA_MODEL,
@@ -907,7 +907,7 @@ function wireComputerUse(enabled: boolean): void {
 }
 
 async function main() {
-  const display = createTerminalDisplay();
+  const display = createTerminalDisplay({ verbose: Boolean(argv.verbose) });
 
   // Native Windows silently degrades both safety and usability (POSIX-only
   // shell lists). Say so before any work starts rather than letting it be
@@ -1556,7 +1556,7 @@ async function main() {
 
   // Use the TUI display for output
   
-  const tuiDisplay = createTuiDisplay();
+  const tuiDisplay = createTuiDisplay({ verbose: Boolean(argv.verbose) });
   // Shared context-health tracker: the loop records compaction events and
   // per-turn snapshots into it; the /context command reads it back. The
   // system-prompt source starts empty — the loop calls updateSystem() with
@@ -2651,6 +2651,26 @@ async function handleReplCommand(input: string, c: ReplCtx): Promise<ReplCommand
     return { handled: true };
   }
 
+  if (input === ':verbose' || input === '/verbose'
+      || input.startsWith(':verbose ') || input.startsWith('/verbose ')) {
+    const arg = input.replace(/^[:/]verbose\s*/, '').trim().toLowerCase();
+    const cur = c.display.isVerbose?.() ?? false;
+    let next: boolean;
+    if (!arg) {
+      next = !cur;
+    } else if (arg === 'on' || arg === 'true' || arg === '1') {
+      next = true;
+    } else if (arg === 'off' || arg === 'false' || arg === '0') {
+      next = false;
+    } else {
+      console.log(ERR(`  ✗ Unknown option "${arg}". Use /verbose [on|off].`));
+      return { handled: true };
+    }
+    c.display.setVerbose?.(next);
+    console.log(OK(`  ✓ Output: ${next ? 'verbose (full tool calls & thoughts)' : 'compact (condensed activity & thoughts)'}`));
+    return { handled: true };
+  }
+
   if (input === ':effort' || input === '/effort'
       || input.startsWith(':effort ') || input.startsWith('/effort ')) {
     const arg = input.replace(/^[:/]effort\s*/, '').trim();
@@ -3100,6 +3120,7 @@ ${CHROME.bold('  aura')} ${chalk.hex(TEXT_DIM_HEX)("— Aura Code: model-agnosti
     --mode gazelle           Same as --gazelle (env: AURA_MODE=gazelle)
     --cwd <path>             Working directory (default: current)
     --models                 List all known model IDs
+    --verbose                Show full tool calls, results, and uncondensed thoughts (default: compact)
     --no-session             Disable conversation history persistence
     --new-session            Force a fresh session (ignore any prior history)
     --resume [id]            Resume latest session, or a specific session by ID

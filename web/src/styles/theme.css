@@ -195,6 +195,171 @@ body.theme-light {
 
 }
 
+/* Blade Runner (1982) — LA 2019 rain-noir: midnight indigo, searchlight cyan & sodium amber */
+:root[data-theme='blade-runner'],
+html[data-theme='blade-runner'] {
+  --bg: #060911;
+  --panel-bg: #0b111e;
+  --panel: #0b111e;
+  --recess: #04070d;
+  --surface-sunken: #04070d;
+  --panel-raised: #111a2b;
+  --surface-float: #162238;
+  --line: rgba(45, 226, 230, 0.14);
+  --line2: rgba(45, 226, 230, 0.28);
+  --line-soft: rgba(45, 226, 230, 0.08);
+  --line-strong: rgba(45, 226, 230, 0.30);
+  --overlay: rgba(6, 9, 17, 0.86);
+  --selection: rgba(45, 226, 230, 0.24);
+
+  --text: #d8e7f2;
+  --text-primary: #d8e7f2;
+  --ink: #f4fbff;
+  --txt: #c4d8e8;
+  --text-dim: #758fa8;
+  --mut: #758fa8;
+  --dim: #546c85;
+  --faint: #2b3e57;
+
+  --acc: #2de2e6;
+  --accent: #2de2e6;
+  --acc2: #ff9e2c;
+  --accent2: #ff9e2c;
+  --onacc: #060911;
+  --accent-bright: #6ef3f6;
+  --accent-dim: #1b6f7a;
+  --accent-wash: rgba(45, 226, 230, 0.11);
+  --accent-edge: rgba(45, 226, 230, 0.36);
+  --terracotta: #2de2e6;
+  --ruby: #ff2e63;
+  --ok: #38d996;
+  --status-success: #38d996;
+  --warn: #ff9e2c;
+  --status-warning: #ff9e2c;
+  --err: #ff3864;
+  --status-error: #ff3864;
+
+  --ctl-top: #132036;
+  --ctl-bottom: #0a111f;
+  --ctl2-top: #192a45;
+  --ctl2-bottom: #0f192b;
+  --ctl2-hover-top: #203556;
+  --ctl2-hover-bottom: #142138;
+  --ctl-edge: rgba(45, 226, 230, 0.16);
+  --ctl-edge-top: rgba(45, 226, 230, 0.28);
+  --ctl-hi: rgba(45, 226, 230, 0.08);
+}
+
+/* Blade Runner 2049 — Deakins radioactive Vegas amber dust & Wallace concrete */
+:root[data-theme='blade-runner-2049'],
+html[data-theme='blade-runner-2049'] {
+  --bg: #0c0907;
+  --panel-bg: #15100c;
+  --panel: #15100c;
+  --recess: #080604;
+  --surface-sunken: #080604;
+  --panel-raised: #1e1611;
+  --surface-float: #271d16;
+  --line: rgba(242, 125, 38, 0.16);
+  --line2: rgba(242, 125, 38, 0.30);
+  --line-soft: rgba(242, 125, 38, 0.09);
+  --line-strong: rgba(242, 125, 38, 0.32);
+  --overlay: rgba(12, 9, 7, 0.86);
+  --selection: rgba(242, 125, 38, 0.26);
+
+  --text: #efe0cc;
+  --text-primary: #efe0cc;
+  --ink: #fff7ec;
+  --txt: #dfc8ac;
+  --text-dim: #9e856d;
+  --mut: #9e856d;
+  --dim: #76604d;
+  --faint: #46362a;
+
+  --acc: #f27d26;
+  --accent: #f27d26;
+  --acc2: #f7b249;
+  --accent2: #f7b249;
+  --onacc: #0c0907;
+  --accent-bright: #ff9e4f;
+  --accent-dim: #874417;
+  --accent-wash: rgba(242, 125, 38, 0.12);
+  --accent-edge: rgba(242, 125, 38, 0.38);
+  --terracotta: #f27d26;
+  --ruby: #e8487f;
+  --ok: #78bd7d;
+  --status-success: #78bd7d;
+  --warn: #f7b249;
+  --status-warning: #f7b249;
+  --err: #e6493a;
+  --status-error: #e6493a;
+
+  --ctl-top: #241a13;
+  --ctl-bottom: #140e0a;
+  --ctl2-top: #2e2118;
+  --ctl2-bottom: #1b130e;
+  --ctl2-hover-top: #3a2a1e;
+  --ctl2-hover-bottom: #231812;
+  --ctl-edge: rgba(242, 125, 38, 0.16);
+  --ctl-edge-top: rgba(247, 178, 73, 0.26);
+  --ctl-hi: rgba(247, 178, 73, 0.08);
+}
+
+/* Blade Runner 2099 — next-era obsidian, holographic magenta-rose & glacial cyber-cyan */
+:root[data-theme='blade-runner-2099'],
+html[data-theme='blade-runner-2099'] {
+  --bg: #07060c;
+  --panel-bg: #0f0d18;
+  --panel: #0f0d18;
+  --recess: #040308;
+  --surface-sunken: #040308;
+  --panel-raised: #171426;
+  --surface-float: #201c34;
+  --line: rgba(255, 59, 154, 0.15);
+  --line2: rgba(255, 59, 154, 0.30);
+  --line-soft: rgba(255, 59, 154, 0.08);
+  --line-strong: rgba(61, 245, 255, 0.30);
+  --overlay: rgba(7, 6, 12, 0.86);
+  --selection: rgba(255, 59, 154, 0.26);
+
+  --text: #e4e2f2;
+  --text-primary: #e4e2f2;
+  --ink: #f8f7ff;
+  --txt: #d0cde4;
+  --text-dim: #8781a8;
+  --mut: #8781a8;
+  --dim: #625c82;
+  --faint: #353052;
+
+  --acc: #ff3b9a;
+  --accent: #ff3b9a;
+  --acc2: #3df5ff;
+  --accent2: #3df5ff;
+  --onacc: #07060c;
+  --accent-bright: #ff70b7;
+  --accent-dim: #852459;
+  --accent-wash: rgba(255, 59, 154, 0.12);
+  --accent-edge: rgba(255, 59, 154, 0.38);
+  --terracotta: #ff3b9a;
+  --ruby: #ff1f6b;
+  --ok: #2ee89d;
+  --status-success: #2ee89d;
+  --warn: #ffb84d;
+  --status-warning: #ffb84d;
+  --err: #ff3358;
+  --status-error: #ff3358;
+
+  --ctl-top: #1d1830;
+  --ctl-bottom: #0e0b18;
+  --ctl2-top: #26203f;
+  --ctl2-bottom: #141124;
+  --ctl2-hover-top: #312950;
+  --ctl2-hover-bottom: #1b1730;
+  --ctl-edge: rgba(255, 59, 154, 0.18);
+  --ctl-edge-top: rgba(61, 245, 255, 0.25);
+  --ctl-hi: rgba(255, 59, 154, 0.08);
+}
+
 * { box-sizing: border-box; }
 
 html, body, #root {

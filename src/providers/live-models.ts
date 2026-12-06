@@ -220,7 +220,8 @@ const OPENAI_COMPAT_MODELS: Record<string, { base: string; envKey: string; prefi
   deepseek:       { base: 'https://api.deepseek.com/v1',    envKey: 'DEEPSEEK_API_KEY', prefix: 'deepseek/' },
   openai:         { base: 'https://api.openai.com/v1',      envKey: 'OPENAI_API_KEY',   prefix: '', exclude: OPENAI_EXCLUDE },
   glm:            { base: 'https://api.z.ai/api/paas/v4',   envKey: 'ZHIPU_API_KEY',    prefix: '' },
-  'opencode-zen': { base: 'https://opencode.ai/zen/v1',     envKey: 'OPENCODE_API_KEY', prefix: 'zen/' },
+  'opencode-zen': { base: 'https://opencode.ai/zen/v1',     envKey: 'OPENCODE_API_KEY',    prefix: 'zen/',          exclude: /embed|transcribe|image|video/i },
+  'opencode-go':  { base: 'https://opencode.ai/zen/go/v1',  envKey: 'OPENCODE_GO_API_KEY', prefix: 'go-anthropic/', exclude: /embed|transcribe|image|video/i },
   fireworks:      { base: 'https://api.fireworks.ai/inference/v1', envKey: 'FIREWORKS_API_KEY', prefix: 'fireworks/' },
   qwen:           { base: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', envKey: 'DASHSCOPE_API_KEY', prefix: 'qwen/' },
   minimax:        { base: 'https://api.minimax.io/v1',      envKey: 'MINIMAX_API_KEY',   prefix: 'minimax/' },
@@ -256,7 +257,7 @@ async function fetchOpenAICompatModels(cfg: { base: string; envKey: string; pref
   const d = await r.json() as { data?: { id: string }[] };
   return (d.data ?? [])
     .filter(m => !cfg.exclude || !cfg.exclude.test(m.id))
-    .map(m => ({ id: `${cfg.prefix}${m.id}`, name: m.id }))
+    .map(m => ({ id: `${cfg.prefix}${m.id}`, name: m.id, ...((/[-:]free$/i.test(m.id) || m.id === 'big-pickle') ? { free: true } : {}) }))
     .sort((a, b) => a.id.localeCompare(b.id));
 }
 
@@ -447,7 +448,7 @@ export const PROVIDER_LIST: ProviderEntry[] = [
   { id: 'codex',        name: 'ChatGPT (Codex)',           desc: 'ChatGPT subscription sign-in, no API key',      loginFamily: 'codex' },
   { id: 'openai',       name: 'OpenAI',                    desc: 'GPT models direct API',                         envKey: 'OPENAI_API_KEY',      liveFetch: true },
   { id: 'opencode-zen', name: 'OpenCode Zen',              desc: 'Pay-as-you-go endpoint',                        envKey: 'OPENCODE_API_KEY',    liveFetch: true },
-  { id: 'opencode-go',  name: 'OpenCode Go',               desc: '$10/month subscription',                        envKey: 'OPENCODE_GO_API_KEY' },
+  { id: 'opencode-go',  name: 'OpenCode Go',               desc: '$10/month subscription + free tier',            envKey: 'OPENCODE_GO_API_KEY', liveFetch: true },
   { id: 'lmstudio',     name: 'LM Studio',                 desc: 'Local desktop app with built-in model server',  liveFetch: true },
   { id: 'huggingface',  name: 'Hugging Face',              desc: 'Inference Providers',                           envKey: 'HUGGINGFACE_API_KEY', liveFetch: true },
   { id: 'vertex',       name: 'Google Vertex AI',          desc: 'Gemini under a GCP project; ADC or gcloud token', envKey: 'GOOGLE_VERTEX_ACCESS_TOKEN' },
