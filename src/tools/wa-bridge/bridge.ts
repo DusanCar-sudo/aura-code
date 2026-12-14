@@ -164,12 +164,12 @@ async function main(): Promise<void> {
   }
 
   const b = (await import('@whiskeysockets/baileys')) as Baileys;
-  const { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage } = b;
+  const { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion, downloadMediaMessage } = b;
   const qrcode = (await import('qrcode-terminal')).default;
 
   fs.mkdirSync(SESSION_DIR, { recursive: true });
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  let { version } = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8000) });
 
   let sock: ReturnType<typeof makeWASocket> | null = null;
   let ready = false;
@@ -267,7 +267,13 @@ async function main(): Promise<void> {
           process.exit(0);
         }
         log(`connection closed (${code ?? 'unknown'}) — reconnecting`);
-        setTimeout(connect, 3000);
+        setTimeout(async () => {
+          if (code === 405) {
+            const latest = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8000) });
+            if (latest.isLatest) version = latest.version;
+          }
+          connect();
+        }, code === 405 ? 30000 : 3000);
       }
     });
   }
