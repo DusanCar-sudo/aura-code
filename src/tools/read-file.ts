@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
 import { BINARY_EXTENSIONS } from '../config/defaults.js';
-import { resolveInRoot, PathJailError } from '../safety/path-jail.js';
+import { resolveToolPath, PathJailError } from '../safety/path-jail.js';
 import { extractPdfText } from './pdf-text.js';
 
 export interface ReadFileInput {
@@ -16,7 +16,7 @@ export interface ReadFileInput {
 // immediately; executeTool already awaited this call.
 export async function readFile(input: ReadFileInput, cwd: string): Promise<string> {
   let filePath: string;
-  try { filePath = resolveInRoot(cwd, input.path); }
+  try { filePath = resolveToolPath(cwd, input.path); }
   catch (e) { if (e instanceof PathJailError) return `Error: ${e.message}`; throw e; }
 
   if (!fs.existsSync(filePath)) {

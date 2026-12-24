@@ -4,16 +4,14 @@
  * Three vendors on this machine are reachable only through a browser login,
  * not an API key:
  *
- *   Codex (ChatGPT)  ~/.codex/auth.json              Responses API
+ *   Codex (ChatGPT)  ~/.aura/accounts/codex/          Responses API
+ *                    ~/.codex/auth.json             legacy fallback
  *   Anthropic        ~/.claude/.credentials.json     Messages API (subscription OAuth)
  *                    ~/.claude.json `primaryApiKey`  Messages API (stored API key)
  *   Google           ~/.gemini/oauth_creds.json      Code Assist API
  *   Nous Research    ~/.hermes/auth.json             OpenAI-compatible API
  *
- * Each store is owned by another CLI, so this module is deliberately a
- * *reader first*: it never creates a store, never writes unless a refresh
- * rotated the token, and always writes the rotated value back. That last rule
- * is not politeness — Codex and Nous both hand out rotating refresh tokens,
+ * Shared grants are written back after refresh. Codex and Nous both hand out rotating refresh tokens,
  * and redeeming one without persisting the replacement is treated as token
  * theft. Nous revokes the whole session chain on it (`refresh_token_reused`),
  * which would sign the user out of Hermes as well as Aura.
@@ -27,6 +25,10 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
+import {
+  accountFile, accountConfigDir, auraHome, listLoginAccounts, pickLoginAccount, reportLoginFailure,
+  setActiveLoginAccount, normalizeAccountLabel,
+} from './accounts.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared file helpers
@@ -134,60 +136,90 @@ interface CodexTokenStore {
 }
 
 export function codexAuthFile(): string {
-  return path.join(homeDir(), '.codex', 'auth.json');
+  return path.join(process.env.CODEX_HOME?.trim() || path.join(homeDir(), '.codex'), 'auth.json');
 }
 
-let codexCached: { token: string; accountId?: string; until: number } | undefined;
 let googleCached: { token: string; projectId?: string; until: number } | undefined;
+/** Account label behind the last resolved Claude/Qwen subscription token
+ *  (multi-account failover reporting; undefined = legacy single store). */
+let claudeLoginLabel: string | undefined;
+let qwenLoginLabel: string | undefined;
+export function getLastClaudeLoginLabel(): string | undefined { return claudeLoginLabel; }
+export function getLastQwenLoginLabel(): string | undefined { return qwenLoginLabel; }
 
 /** Drop the in-memory token caches (tests, and after a forced re-login). */
 export function resetLoginCache(): void {
-  codexCached = undefined;
   nousCached = undefined;
   googleCached = undefined;
   claudeCached = undefined;
   metaCached = undefined;
+  qwenCached = undefined;
+  claudeLoginLabel = undefined;
+  qwenLoginLabel = undefined;
 }
 
-/**
- * A usable Codex access token, refreshing and persisting the rotation when
- * the stored one is expired or about to expire.
- */
-export async function resolveCodexLogin(): Promise<CodexLogin | undefined> {
-  if (codexCached && codexCached.until - Date.now() > CODEX_REFRESH_SKEW_MS) {
-    return {
-      accessToken: codexCached.token,
-      accountId: codexCached.accountId,
-      baseUrl: CODEX_RESPONSES_BASE_URL,
-    };
+/** Managed logins take precedence over the existing Codex CLI sign-in. */
+export function codexAccountLabels(): string[] {
+  return listLoginAccounts('codex').filter(label => hasCodexTokens(accountFile('codex', label)));
+}
+
+function hasCodexTokens(file: string): boolean {
+  const tokens = readJson<CodexTokenStore>(file)?.tokens;
+  return !!(tokens?.access_token || tokens?.refresh_token);
+}
+
+async function withCodexLock<T>(fn: () => Promise<T>): Promise<T> {
+  const release = await acquireFlock(path.join(auraHome(), 'accounts', 'codex.lock'), 25_000, true);
+  if (!release) throw new Error('Could not lock the Aura ChatGPT account store. Check that flock is installed and retry.');
+  try {
+    return await fn();
+  } finally {
+    await release();
   }
+}
 
-  const store = readJson<CodexTokenStore>(codexAuthFile())?.tokens;
-  if (!store) return undefined;
+export async function coolDownCodexAccount(label: string, status: number, message: string, retryAt?: number): Promise<void> {
+  await withCodexLock(async () => {
+    reportLoginFailure('codex', label, codexAccountLabels(), status, message, retryAt);
+  });
+}
 
-  const fresh = (readJson<CodexTokenStore>(codexAuthFile())?.tokens) ?? store;
-  const usable = tokenUsable(fresh.access_token, CODEX_REFRESH_SKEW_MS);
-  const accessToken = usable ? fresh.access_token : undefined;
+export async function removeCodexAccount(rawLabel: string): Promise<void> {
+  const label = validateCodexLabel(rawLabel);
+  await withCodexLock(async () => fs.promises.unlink(accountFile('codex', label)));
+}
 
-  if (!accessToken) {
-    if (!fresh.refresh_token) {
-      // No way to recover — hand back whatever is there so the request at
-      // least fails with the provider's own 401 rather than "not logged in".
-      return fresh.access_token
-        ? { accessToken: fresh.access_token, accountId: fresh.account_id, baseUrl: CODEX_RESPONSES_BASE_URL }
-        : undefined;
-    }
-    const rotated = await refreshCodexToken(fresh.refresh_token);
+/** Refresh a grant once across processes and persist the replacement before releasing the lock. */
+export async function resolveCodexLogin(label?: string, rejectedToken?: string): Promise<CodexLogin | undefined> {
+  const file = label ? accountFile('codex', label) : codexAuthFile();
+  const login = (tokens: NonNullable<CodexTokenStore['tokens']>): CodexLogin | undefined =>
+    tokens.access_token ? {
+      accessToken: tokens.access_token,
+      accountId: tokens.account_id ?? readAccountId(tokens.access_token),
+      baseUrl: CODEX_RESPONSES_BASE_URL,
+    } : undefined;
+  const needRefresh = (tokens: NonNullable<CodexTokenStore['tokens']>) =>
+    !tokenUsable(tokens.access_token, CODEX_REFRESH_SKEW_MS) || tokens.access_token === rejectedToken && rejectedToken !== undefined;
+
+  const initial = readJson<CodexTokenStore>(file)?.tokens;
+  if (!initial) return undefined;
+  if (!needRefresh(initial) || !initial.refresh_token) return login(initial);
+
+  return withCodexLock(async () => {
+    const store = readJson<CodexTokenStore>(file);
+    const tokens = store?.tokens;
+    if (!store || !tokens) return undefined;
+    if (!needRefresh(tokens) || !tokens.refresh_token) return login(tokens);
+
+    const rotated = await refreshCodexToken(tokens.refresh_token);
     if (!rotated) return undefined;
-    persistCodexTokens(rotated);
-    return {
-      accessToken: rotated.accessToken,
-      accountId: rotated.accountId ?? fresh.account_id,
-      baseUrl: CODEX_RESPONSES_BASE_URL,
-    };
-  }
-
-  return { accessToken, accountId: fresh.account_id, baseUrl: CODEX_RESPONSES_BASE_URL };
+    tokens.access_token = rotated.accessToken;
+    if (rotated.refreshToken) tokens.refresh_token = rotated.refreshToken;
+    if (rotated.accountId) tokens.account_id = rotated.accountId;
+    store.last_refresh = new Date().toISOString();
+    if (!writeJsonAtomic(file, store)) throw new Error('Could not save the refreshed ChatGPT login. Sign in again.');
+    return login(tokens);
+  });
 }
 
 async function refreshCodexToken(
@@ -241,19 +273,25 @@ function readAccountId(idToken: string | undefined): string | undefined {
   }
 }
 
-function persistCodexTokens(rotated: {
-  accessToken: string;
-  refreshToken?: string;
-  accountId?: string;
-}): void {
-  const file = codexAuthFile();
-  const data = readJson<CodexTokenStore>(file);
-  if (!data?.tokens) return;
-  data.tokens.access_token = rotated.accessToken;
-  if (rotated.refreshToken) data.tokens.refresh_token = rotated.refreshToken;
-  if (rotated.accountId) data.tokens.account_id = rotated.accountId;
-  data.last_refresh = new Date().toISOString();
-  writeJsonAtomic(file, data);
+/** Distinguish two people in the same workspace as well as two personal accounts. */
+function codexPrincipal(token: string | undefined): string | undefined {
+  if (!token) return undefined;
+  try {
+    const claims = JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString('utf8'));
+    const user = claims['https://api.openai.com/auth']?.chatgpt_user_id
+      ?? claims.sub ?? claims['https://api.openai.com/profile']?.email;
+    return typeof user === 'string' && user ? user : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function validateCodexLabel(raw: string): string {
+  const label = normalizeAccountLabel(raw);
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(label) || !/[a-z0-9]/i.test(raw.trim())) {
+    throw new Error('Use a ChatGPT account label that starts with a letter or number (up to 64 characters).');
+  }
+  return label;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -314,8 +352,42 @@ export function claudeCredentialsFile(): string {
   return path.join(homeDir(), '.claude', '.credentials.json');
 }
 
+/** Per-account Claude config dir credentials (`~/.aura/accounts/claude/<label>/.credentials.json`). */
+export function claudeAccountCredentialsFile(label: string): string {
+  return path.join(accountConfigDir('claude', label), '.credentials.json');
+}
+
+function readClaudeOAuthStoreFrom(file: string): ClaudeCredentialsStore['claudeAiOauth'] | undefined {
+  return readJson<ClaudeCredentialsStore>(file)?.claudeAiOauth;
+}
+
+/** Account labels that actually hold a Claude OAuth credential. */
+function claudeAccountLabels(): string[] {
+  return listLoginAccounts('claude').filter(label => {
+    const oauth = readClaudeOAuthStoreFrom(claudeAccountCredentialsFile(label));
+    return !!(oauth && (oauth.accessToken || oauth.refreshToken));
+  });
+}
+
+/**
+ * Which Claude credential file is active: the picked multi-account store
+ * (`aura login claude --account leanproiq@gmail.com`) when any account
+ * store exists, else the legacy Claude Code file. Sets claudeLoginLabel
+ * so quota failover can bench the right subscription.
+ */
+function activeClaudeCredentialsFile(): { file: string; label?: string } {
+  const labels = claudeAccountLabels();
+  if (labels.length > 0) {
+    const label = pickLoginAccount('claude', labels) ?? labels[0]!;
+    claudeLoginLabel = label;
+    return { file: claudeAccountCredentialsFile(label), label };
+  }
+  claudeLoginLabel = undefined;
+  return { file: claudeCredentialsFile() };
+}
+
 function readClaudeOAuthStore(): ClaudeCredentialsStore['claudeAiOauth'] | undefined {
-  return readJson<ClaudeCredentialsStore>(claudeCredentialsFile())?.claudeAiOauth;
+  return readClaudeOAuthStoreFrom(activeClaudeCredentialsFile().file);
 }
 
 /** Whether a Claude subscription OAuth login exists (token may need refresh). */
@@ -367,8 +439,9 @@ async function refreshClaudeOAuthToken(refreshToken: string): Promise<ClaudeOAut
     const expiresAt = typeof tokens.expires_in === 'number'
       ? Date.now() + tokens.expires_in * 1000
       : Date.now() + 55 * 60_000;
-    const existing = readJson<ClaudeCredentialsStore>(claudeCredentialsFile()) ?? {};
-    writeJsonAtomic(claudeCredentialsFile(), {
+    const credsFile = activeClaudeCredentialsFile().file;
+    const existing = readJson<ClaudeCredentialsStore>(credsFile) ?? {};
+    writeJsonAtomic(credsFile, {
       ...existing,
       claudeAiOauth: {
         ...(existing.claudeAiOauth ?? {}),
@@ -702,7 +775,7 @@ async function withNousLock<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-function acquireFlock(lockFile: string, waitMs: number): Promise<(() => void) | undefined> {
+function acquireFlock(lockFile: string, waitMs: number, required = false): Promise<(() => void | Promise<void>) | undefined> {
   return new Promise((resolve) => {
     try {
       fs.mkdirSync(path.dirname(lockFile), { recursive: true, mode: 0o700 });
@@ -719,7 +792,7 @@ function acquireFlock(lockFile: string, waitMs: number): Promise<(() => void) | 
     }
 
     let settled = false;
-    const finish = (release?: () => void) => {
+    const finish = (release?: () => void | Promise<void>) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -728,12 +801,14 @@ function acquireFlock(lockFile: string, waitMs: number): Promise<(() => void) | 
     const kill = () => { try { child.kill(); } catch { /* already gone */ } };
     const timer = setTimeout(() => {
       // Never got the lock in time — run unlocked rather than fail the call.
-      finish(kill);
+      if (required) { child.stdin?.end(); kill(); finish(); }
+      else finish(kill);
     }, waitMs);
     if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
       (timer as NodeJS.Timeout).unref();
     }
 
+    child.stdin?.on('error', () => { /* lock holder exited */ });
     child.on('error', () => finish(undefined));
     child.on('exit', () => finish(undefined));
 
@@ -741,13 +816,19 @@ function acquireFlock(lockFile: string, waitMs: number): Promise<(() => void) | 
     child.stdout?.on('data', (chunk: Buffer) => {
       seen += chunk.toString('utf8');
       if (!seen.includes('LOCKED')) return;
-      finish(() => {
-        try { child.stdin?.end(); } catch { /* already closed */ }
-        // Belt and braces: if stdin somehow does not end `cat`, the lock is
-        // still dropped when the process dies.
-        const t = setTimeout(kill, 3_000);
-        if (typeof t === 'object' && t !== null && 'unref' in t) (t as NodeJS.Timeout).unref();
-      });
+      finish(() => new Promise<void>(resolveReleased => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolveReleased();
+          return;
+        }
+        const timer = setTimeout(kill, 3_000);
+        timer.unref();
+        child.once('exit', () => {
+          clearTimeout(timer);
+          resolveReleased();
+        });
+        child.stdin?.end();
+      }));
     });
   });
 }
@@ -757,8 +838,7 @@ function acquireFlock(lockFile: string, waitMs: number): Promise<(() => void) | 
 // ─────────────────────────────────────────────────────────────────────────────
 
 export function hasCodexLogin(): boolean {
-  const tokens = readJson<CodexTokenStore>(codexAuthFile())?.tokens;
-  return !!(tokens && (tokens.access_token || tokens.refresh_token));
+  return codexAccountLabels().length > 0 || hasCodexTokens(codexAuthFile());
 }
 
 export function hasAnthropicLogin(): boolean {
@@ -1007,6 +1087,7 @@ function openBrowserUrl(url: string): void {
   const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
   try {
     const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
+    child.on('error', () => { /* caller already has the URL */ });
     child.unref();
   } catch {
     // Headless or restricted environment — caller already prints the URL.
@@ -1042,8 +1123,11 @@ async function waitForOAuthCallback(opts: {
   let port: number;
   try {
     port = await listenPort(opts.preferredPort ?? 0);
-  } catch {
-    port = await listenPort(0);
+  } catch (error) {
+    if (opts.preferredPort === 1455 && (error as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+      throw new Error('ChatGPT sign-in needs port 1455. Finish the other Codex sign-in and try again.');
+    }
+    throw error;
   }
 
   const host = opts.preferredPort === 1455 && port === 1455 ? 'localhost' : '127.0.0.1';
@@ -1070,6 +1154,11 @@ async function waitForOAuthCallback(opts: {
         const err = reqUrl.searchParams.get('error');
         const state = reqUrl.searchParams.get('state');
         const code = reqUrl.searchParams.get('code');
+        if (state !== opts.expectedState) {
+          res.writeHead(400);
+          res.end('Invalid OAuth state');
+          return;
+        }
         if (err) {
           res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
           res.end(`<html><body><h2>Aura sign-in failed</h2><p>${err}</p></body></html>`);
@@ -1078,7 +1167,7 @@ async function waitForOAuthCallback(opts: {
           reject(new Error(`OAuth error: ${err}`));
           return;
         }
-        if (!code || state !== opts.expectedState) {
+        if (!code) {
           res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
           res.end('<html><body><h2>Invalid OAuth state or missing code</h2></body></html>');
           return;
@@ -1167,7 +1256,8 @@ export async function loginWithGoogle(log?: (msg: string) => void): Promise<Goog
 }
 
 /** Interactive browser OAuth PKCE login for ChatGPT (Codex store). */
-export async function loginWithCodex(log?: (msg: string) => void): Promise<CodexLogin> {
+export async function loginWithCodex(log?: (msg: string) => void, label = 'default'): Promise<CodexLogin> {
+  const requestedLabel = validateCodexLabel(label);
   const { verifier, challenge, state } = pkcePair();
   const { code, redirectUri } = await waitForOAuthCallback({
     callbackPath: '/auth/callback',
@@ -1180,6 +1270,7 @@ export async function loginWithCodex(log?: (msg: string) => void): Promise<Codex
         client_id: CODEX_CLIENT_ID,
         redirect_uri: redir,
         scope: 'openid profile email offline_access',
+        prompt: 'login',
         code_challenge: challenge,
         code_challenge_method: 'S256',
         id_token_add_organizations: 'true',
@@ -1204,7 +1295,7 @@ export async function loginWithCodex(log?: (msg: string) => void): Promise<Codex
     signal: timeoutSignal(20_000),
   });
   if (!res.ok) {
-    throw new Error(`ChatGPT token exchange failed (HTTP ${res.status}): ${await res.text()}`);
+    throw new Error(`ChatGPT token exchange failed (HTTP ${res.status}).`);
   }
   const tokens = await res.json() as {
     access_token?: string;
@@ -1213,25 +1304,32 @@ export async function loginWithCodex(log?: (msg: string) => void): Promise<Codex
   };
   if (!tokens.access_token) throw new Error('ChatGPT token exchange returned no access_token.');
 
-  const accountId = readAccountId(tokens.id_token);
-  const existing = readJson<CodexTokenStore>(codexAuthFile()) ?? {};
-  writeJsonAtomic(codexAuthFile(), {
-    ...existing,
-    tokens: {
-      ...(existing.tokens ?? {}),
-      access_token: tokens.access_token,
-      ...(tokens.refresh_token ? { refresh_token: tokens.refresh_token } : {}),
-      ...(accountId ? { account_id: accountId } : {}),
-    },
-    last_refresh: new Date().toISOString(),
+  const accountId = readAccountId(tokens.id_token) ?? readAccountId(tokens.access_token);
+  const principal = codexPrincipal(tokens.access_token);
+  await withCodexLock(async () => {
+    const duplicate = principal && codexAccountLabels().find(existing => {
+      const other = readJson<CodexTokenStore>(accountFile('codex', existing))?.tokens;
+      return other?.account_id === accountId && codexPrincipal(other?.access_token) === principal;
+    });
+    const savedLabel = duplicate || requestedLabel;
+    if (!writeJsonAtomic(accountFile('codex', savedLabel), {
+      tokens: { access_token: tokens.access_token, refresh_token: tokens.refresh_token, account_id: accountId },
+      last_refresh: new Date().toISOString(),
+    } satisfies CodexTokenStore)) throw new Error('Could not save the ChatGPT login.');
+    setActiveLoginAccount('codex', savedLabel, true);
+    log?.(`Saved ChatGPT account "${savedLabel}".`);
   });
-
-  codexCached = undefined;
   return { accessToken: tokens.access_token, accountId, baseUrl: CODEX_RESPONSES_BASE_URL };
 }
 
-/** Interactive browser OAuth PKCE login for Claude (Claude Code credential store). */
-export async function loginWithClaude(log?: (msg: string) => void): Promise<ClaudeOAuthLogin> {
+/**
+ * Interactive browser OAuth PKCE login for Claude. With `label`, the
+ * credential lands in that account's own store
+ * (`~/.aura/accounts/claude/<label>/.credentials.json`, usable by the
+ * official CLI via CLAUDE_CONFIG_DIR) and becomes the active Claude
+ * account; without it, the legacy Claude Code store is used as before.
+ */
+export async function loginWithClaude(log?: (msg: string) => void, accountLabel?: string): Promise<ClaudeOAuthLogin> {
   const { verifier, challenge, state } = pkcePair();
   const { code, redirectUri } = await waitForOAuthCallback({
     callbackPath: '/callback',
@@ -1279,8 +1377,10 @@ export async function loginWithClaude(log?: (msg: string) => void): Promise<Clau
   const expiresAt = typeof tokens.expires_in === 'number'
     ? Date.now() + tokens.expires_in * 1000
     : Date.now() + 55 * 60_000;
-  const existing = readJson<ClaudeCredentialsStore>(claudeCredentialsFile()) ?? {};
-  writeJsonAtomic(claudeCredentialsFile(), {
+  const label = accountLabel ? normalizeAccountLabel(accountLabel) : undefined;
+  const credsFile = label ? claudeAccountCredentialsFile(label) : claudeCredentialsFile();
+  const existing = readJson<ClaudeCredentialsStore>(credsFile) ?? {};
+  writeJsonAtomic(credsFile, {
     ...existing,
     claudeAiOauth: {
       ...(existing.claudeAiOauth ?? {}),
@@ -1290,6 +1390,10 @@ export async function loginWithClaude(log?: (msg: string) => void): Promise<Clau
       scopes: CLAUDE_OAUTH_SCOPES.split(' '),
     },
   });
+  if (label) {
+    setActiveLoginAccount('claude', label);
+    claudeLoginLabel = label;
+  }
 
   claudeCached = { token: tokens.access_token, until: expiresAt };
   return { accessToken: tokens.access_token, expiresAt };
@@ -1444,6 +1548,350 @@ export async function loginWithMeta(log?: (msg: string) => void): Promise<MetaLo
   return { accessToken: key, expiresAt: expires };
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Qwen — chat.qwen.ai Plus/Pro subscription (Qwen Code OAuth device flow)
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Aura rides the Qwen Code CLI login when present, exactly like Codex/Claude/
+// Google: `~/.qwen/oauth_creds.json` written by `qwen` / Qwen Code's `/auth`
+// ("Qwen Account with Subscription"). When that file is absent, `aura login
+// qwen` mints Aura's own store below with the same device flow, so no
+// DashScope API key is needed.
+//
+// Wire format (verified Dec 2026 against Qwen Code docs, Revka's
+// oauth-and-subscription page, and the dsh-qwen-sub-oauth plugin, which
+// speaks the current subscription flow after the 2026-04-15 free-tier
+// shutdown):
+//
+//   Device code  POST https://auth.qwen.ai/api/oauth/device/code
+//                  client_id=qwen-code-cli, scope="model:invoke profile:read"
+//   User approves https://chat.qwen.ai/authorize?user_code=…&client=cli
+//                  (the advertised /device URI has no SPA route; /authorize
+//                  is what Qwen Code itself opens)
+//   Token        POST https://auth.qwen.ai/api/oauth/token
+//                  grant_type=urn:ietf:params:oauth:grant-type:device_code
+//   Refresh      POST https://auth.qwen.ai/api/oauth/token
+//                  grant_type=refresh_token
+//   Profile      GET  https://auth.qwen.ai/api/oauth/userinfo
+//   Model calls  POST https://api.qwen.ai/compatible-mode/v1/chat/completions
+//                  Authorization: Bearer <access_token>
+//
+// Aliyun WAF answers 405 + HTML to default HTTP-client agents, so every
+// auth.qwen.ai / api.qwen.ai request MUST carry a QwenCode/… User-Agent.
+
+const QWEN_DEVICE_CODE_URL = 'https://auth.qwen.ai/api/oauth/device/code';
+const QWEN_TOKEN_URL = 'https://auth.qwen.ai/api/oauth/token';
+/** Public CLI client id; not a secret (same value Qwen Code itself sends). */
+const QWEN_CLIENT_ID = 'qwen-code-cli';
+const QWEN_SCOPES = 'model:invoke profile:read';
+const QWEN_DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
+const QWEN_REFRESH_SKEW_MS = 5 * 60_000;
+/** Subscription gateway (OpenAI-compatible). Region DashScope endpoints also
+ *  accept the OAuth token; QWEN_OAUTH_BASE_URL overrides. */
+export const QWEN_OAUTH_API_BASE_URL = 'https://api.qwen.ai/compatible-mode/v1';
+/** Mandatory on auth + model calls — without it Aliyun WAF answers 405 HTML. */
+export const QWEN_USER_AGENT = 'QwenCode/0.5.0 (aura-code)';
+
+export interface QwenLogin {
+  accessToken: string;
+  expiresAt?: number;
+}
+
+interface QwenAuthStore {
+  access?: string;
+  refresh?: string;
+  expires?: number;
+  obtained_at?: string;
+  resource_url?: string;
+  client_id?: string;
+}
+
+/** Aura's own Qwen store — used when the Qwen Code CLI file is absent. */
+export function qwenAuthFile(): string {
+  return path.join(homeDir(), '.aura', 'qwen-auth.json');
+}
+
+/** Qwen Code CLI's store — Aura reads it first and never creates it. */
+export function qwenCodeCliAuthFile(): string {
+  return path.join(homeDir(), '.qwen', 'oauth_creds.json');
+}
+
+function readQwenAuraStore(): QwenAuthStore | undefined {
+  return readJson<QwenAuthStore>(qwenAuthFile());
+}
+
+/** One multi-account subscription store (`~/.aura/accounts/qwen/<label>.json`). */
+function readQwenAccountStore(label: string): QwenAuthStore | undefined {
+  return readJson<QwenAuthStore>(accountFile('qwen', label));
+}
+
+/** Account labels holding a Qwen subscription token. */
+function qwenAccountLabels(): string[] {
+  return listLoginAccounts('qwen').filter(label => {
+    const s = readQwenAccountStore(label);
+    return !!(s && (s.access || s.refresh));
+  });
+}
+
+/**
+ * Read the Qwen Code CLI credential file. The exact key names have drifted
+ * across Qwen Code releases, so every known spelling is accepted; unknown
+ * shapes return undefined rather than a half-credential.
+ */
+function readQwenCliStore(): QwenAuthStore | undefined {
+  const raw = readJson<Record<string, unknown>>(qwenCodeCliAuthFile());
+  if (!raw) return undefined;
+  const pick = (...keys: string[]): unknown => {
+    for (const k of keys) {
+      const v = (raw as Record<string, unknown>)[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+  // Some releases nest under a `token` / `tokens` / `oauth` object.
+  const nested = (['token', 'tokens', 'oauth', 'credentials'] as const)
+    .map(k => raw[k])
+    .find(v => v && typeof v === 'object') as Record<string, unknown> | undefined;
+  const pickNested = (...keys: string[]): unknown => {
+    if (!nested) return undefined;
+    for (const k of keys) {
+      const v = nested[k];
+      if (typeof v === 'string' && (v as string).trim()) return (v as string).trim();
+    }
+    return undefined;
+  };
+  const access = (pick('access_token', 'accessToken', 'access', 'token') ?? pickNested('access_token', 'accessToken', 'access', 'token')) as string | undefined;
+  const refresh = (pick('refresh_token', 'refreshToken', 'refresh') ?? pickNested('refresh_token', 'refreshToken', 'refresh')) as string | undefined;
+  const expiresRaw = (pick('expires_at', 'expiresAt', 'expiry', 'expiry_date', 'expires') ?? pickNested('expires_at', 'expiresAt', 'expiry', 'expiry_date', 'expires')) as unknown;
+  let expires: number | undefined;
+  if (typeof expiresRaw === 'number' && Number.isFinite(expiresRaw)) {
+    expires = expiresRaw < 1e12 ? expiresRaw * 1000 : expiresRaw;
+  } else if (typeof expiresRaw === 'string' && expiresRaw.trim()) {
+    const n = Number(expiresRaw.trim());
+    if (Number.isFinite(n) && n > 0) expires = n < 1e12 ? n * 1000 : n;
+    else {
+      const t = Date.parse(expiresRaw.trim());
+      if (Number.isFinite(t)) expires = t;
+    }
+  }
+  if (!access && !refresh) return undefined;
+  return { access, refresh, expires };
+}
+
+function qwenEnvStore(): QwenAuthStore | undefined {
+  const access = process.env.QWEN_OAUTH_TOKEN?.trim();
+  const refresh = process.env.QWEN_OAUTH_REFRESH_TOKEN?.trim();
+  if (!access && !refresh) return undefined;
+  return { access: access || undefined, refresh: refresh || undefined };
+}
+
+let qwenCached: { token: string; until: number } | undefined;
+
+export function hasQwenLogin(): boolean {
+  if (qwenEnvStore()?.access || qwenEnvStore()?.refresh) return true;
+  if (readQwenCliStore()?.access || readQwenCliStore()?.refresh) return true;
+  if (qwenAccountLabels().length > 0) return true;
+  const store = readQwenAuraStore();
+  return !!(store && (store.access || store.refresh));
+}
+
+function qwenClientId(): string {
+  return process.env.QWEN_OAUTH_CLIENT_ID?.trim() || QWEN_CLIENT_ID;
+}
+
+async function refreshQwenToken(refreshToken: string): Promise<{ accessToken: string; refreshToken?: string; expiresIn?: number } | undefined> {
+  try {
+    const res = await fetch(QWEN_TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+        'User-Agent': QWEN_USER_AGENT,
+      },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        client_id: qwenClientId(),
+      }).toString(),
+      signal: timeoutSignal(20_000),
+    });
+    if (!res.ok) return undefined;
+    const payload = await res.json() as {
+      access_token?: string; refresh_token?: string; expires_in?: number;
+    };
+    if (typeof payload.access_token !== 'string' || !payload.access_token.trim()) return undefined;
+    return {
+      accessToken: payload.access_token.trim(),
+      refreshToken: typeof payload.refresh_token === 'string' && payload.refresh_token.trim()
+        ? payload.refresh_token.trim()
+        : undefined,
+      expiresIn: typeof payload.expires_in === 'number' ? payload.expires_in : undefined,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A usable Qwen subscription access token. Precedence: explicit
+ * QWEN_OAUTH_TOKEN env → Qwen Code CLI file → Aura's own store, refreshing
+ * the stored refresh token just-in-time. Rotated values are written back to
+ * Aura's own store only — the CLI-owned file is never written.
+ */
+export async function resolveQwenLogin(): Promise<QwenLogin | undefined> {
+  if (qwenCached && qwenCached.until - Date.now() > QWEN_REFRESH_SKEW_MS) {
+    return { accessToken: qwenCached.token, expiresAt: qwenCached.until };
+  }
+  const env = qwenEnvStore();
+  if (env?.access && tokenUsable(env.access, QWEN_REFRESH_SKEW_MS)) {
+    const exp = jwtExpMs(env.access) ?? Date.now() + 60_000;
+    qwenCached = { token: env.access, until: exp };
+    return { accessToken: env.access, expiresAt: exp };
+  }
+  const cli = readQwenCliStore();
+  if (cli?.access && tokenUsable(cli.access, QWEN_REFRESH_SKEW_MS)) {
+    const exp = cli.expires ?? jwtExpMs(cli.access) ?? Date.now() + 60_000;
+    qwenCached = { token: cli.access, until: exp };
+    return { accessToken: cli.access, expiresAt: exp };
+  }
+  // Multi-account subscriptions (`aura login qwen --account <gmail>`):
+  // the pinned/healthy account store outranks the legacy single store.
+  const labels = qwenAccountLabels();
+  const picked = labels.length > 0 ? pickLoginAccount('qwen', labels) : undefined;
+  const acct = picked ? readQwenAccountStore(picked) : undefined;
+  if (acct?.access && tokenUsable(acct.access, QWEN_REFRESH_SKEW_MS)) {
+    const exp = acct.expires ?? jwtExpMs(acct.access) ?? Date.now() + 60_000;
+    qwenCached = { token: acct.access, until: exp };
+    qwenLoginLabel = picked;
+    return { accessToken: acct.access, expiresAt: exp };
+  }
+  const store = readQwenAuraStore();
+  const candidate = acct ?? cli ?? store;
+  if (candidate?.access && tokenUsable(candidate.access, QWEN_REFRESH_SKEW_MS)) {
+    const exp = candidate.expires ?? jwtExpMs(candidate.access) ?? Date.now() + 60_000;
+    qwenCached = { token: candidate.access, until: exp };
+    if (acct) qwenLoginLabel = picked;
+    return { accessToken: candidate.access, expiresAt: exp };
+  }
+  const refresh = env?.refresh ?? cli?.refresh ?? acct?.refresh ?? store?.refresh;
+  if (!refresh) {
+    return candidate?.access ? { accessToken: candidate.access } : undefined;
+  }
+  const rotated = await refreshQwenToken(refresh);
+  if (!rotated) return candidate?.access ? { accessToken: candidate.access } : undefined;
+  const expires = Date.now() + (rotated.expiresIn && rotated.expiresIn > 0 ? rotated.expiresIn : 3600) * 1000;
+  // Rotated values go back to the store they came from (account file when
+  // the refresh was an account store's), never to the Qwen CLI-owned file.
+  const targetFile = acct && picked ? accountFile('qwen', picked) : qwenAuthFile();
+  writeJsonAtomic(targetFile, {
+    ...(acct ?? store ?? {}),
+    access: rotated.accessToken,
+    refresh: rotated.refreshToken ?? refresh,
+    expires,
+    obtained_at: new Date().toISOString(),
+    client_id: qwenClientId(),
+  });
+  if (acct && picked) qwenLoginLabel = picked;
+  qwenCached = { token: rotated.accessToken, until: expires };
+  return { accessToken: rotated.accessToken, expiresAt: expires };
+}
+
+/**
+ * Interactive device-code login for a chat.qwen.ai Plus/Pro subscription.
+ * With `label` (e.g. `leanproiq@gmail.com`), the token lands in that
+ * account's own store and becomes the active Qwen account, so the second
+ * Gmail subscription can fail over from the first.
+ */
+export async function loginWithQwen(log?: (msg: string) => void, accountLabel?: string): Promise<QwenLogin> {
+  const startRes = await fetch(QWEN_DEVICE_CODE_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+      'User-Agent': QWEN_USER_AGENT,
+    },
+    body: new URLSearchParams({
+      client_id: qwenClientId(),
+      scope: QWEN_SCOPES,
+    }).toString(),
+    signal: timeoutSignal(30_000),
+  });
+  if (!startRes.ok) {
+    throw new Error(`Qwen login could not be started (HTTP ${startRes.status}): ${(await startRes.text()).slice(0, 300)}`);
+  }
+  const device = await startRes.json() as {
+    device_code?: string; user_code?: string;
+    verification_uri?: string; verification_url?: string;
+    verification_uri_complete?: string; verificationUri?: string;
+    interval?: number; expires_in?: number;
+  };
+  if (!device.device_code || !device.user_code) {
+    throw new Error('Qwen device authorization returned an incomplete response.');
+  }
+  // The advertised /device URI has no SPA route; /authorize is what Qwen Code
+  // itself opens (see dsh-qwen-sub-oauth troubleshooting).
+  const verifyUrl = device.verification_uri_complete
+    ?? device.verificationUri
+    ?? `https://chat.qwen.ai/authorize?user_code=${encodeURIComponent(device.user_code)}&client=cli`;
+  log?.(`Open this URL and approve code ${device.user_code}:\n  ${verifyUrl}`);
+  openBrowserUrl(verifyUrl);
+
+  const deadline = Date.now() + (typeof device.expires_in === 'number' ? device.expires_in : 900) * 1000;
+  let intervalMs = Math.max(1, typeof device.interval === 'number' ? device.interval : 5) * 1000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+    let res: Response;
+    try {
+      res = await fetch(QWEN_TOKEN_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+          'User-Agent': QWEN_USER_AGENT,
+        },
+        body: new URLSearchParams({
+          grant_type: QWEN_DEVICE_GRANT,
+          device_code: device.device_code,
+          client_id: qwenClientId(),
+        }).toString(),
+        signal: timeoutSignal(30_000),
+      });
+    } catch {
+      continue;
+    }
+    const body = await res.json().catch(() => ({})) as {
+      access_token?: string; refresh_token?: string; expires_in?: number;
+      error?: string; interval?: number;
+    };
+    if (res.ok && body.access_token) {
+      const expires = Date.now() + (typeof body.expires_in === 'number' && body.expires_in > 0 ? body.expires_in : 3600) * 1000;
+      const label = accountLabel ? normalizeAccountLabel(accountLabel) : undefined;
+      if (label) {
+        setActiveLoginAccount('qwen', label);
+        qwenLoginLabel = label;
+      }
+      writeJsonAtomic(label ? accountFile('qwen', label) : qwenAuthFile(), {
+        access: body.access_token,
+        refresh: body.refresh_token,
+        expires,
+        obtained_at: new Date().toISOString(),
+        client_id: qwenClientId(),
+      });
+      qwenCached = { token: body.access_token, until: expires };
+      return { accessToken: body.access_token, expiresAt: expires };
+    }
+    if (body.error === 'authorization_pending') continue;
+    if (body.error === 'slow_down') {
+      intervalMs = Math.max(intervalMs + 5_000, (typeof body.interval === 'number' ? body.interval : 0) * 1000);
+      continue;
+    }
+    if (body.error === 'access_denied') throw new Error('Qwen login was denied in the browser.');
+    if (body.error === 'expired_token') throw new Error('Qwen login request expired — run `aura login qwen` again.');
+    throw new Error(`Qwen login failed (HTTP ${res.status}${body.error ? `: ${body.error}` : ''}).`);
+  }
+  throw new Error('Qwen login request expired — run `aura login qwen` again.');
+}
+
 /** Whether any of Aura's login-backed families is signed in on this machine. */
 export function hasLoginFor(family: string): boolean {
   switch (family) {
@@ -1452,6 +1900,52 @@ export function hasLoginFor(family: string): boolean {
     case 'nous': return hasNousLogin();
     case 'google': return hasGoogleLogin();
     case 'meta': return hasMetaLogin();
+    case 'qwen':
+    case 'qwen-oauth': return hasQwenLogin();
     default: return false;
   }
+}
+
+export async function selectCodexAccount(label: string): Promise<void> {
+  await withCodexLock(async () => {
+    if (!codexAccountLabels().includes(label)) throw new Error('Unknown ChatGPT account.');
+    setActiveLoginAccount('codex', label, true);
+    if (pickLoginAccount('codex', codexAccountLabels(), false) !== label)
+      throw new Error('Could not switch ChatGPT account. Check AURA_ACCOUNT_CODEX and account permissions.');
+  });
+}
+
+export function quotaWindows(rate: any) {
+  const windows = [rate?.primary_window, rate?.secondary_window].flatMap(w => {
+    if (!Number.isFinite(w?.used_percent) || w.used_percent < 0 || w.used_percent > 100) return [];
+    const hours = w.limit_window_seconds / 3600;
+    const name = hours === 168 ? 'Week' : hours > 0 ? hours + 'h' : 'Window';
+    return [{ name, left: Math.floor(100 - w.used_percent) }];
+  });
+  return {
+    left: windows.length ? Math.min(...windows.map(w => w.left)) : null,
+    detail: windows.map(w => w.name + ' ' + w.left + '%').join(' · '),
+  };
+}
+
+export async function codexUsage() {
+  const labels = codexAccountLabels();
+  const active = pickLoginAccount('codex', labels, false);
+  return Promise.all(labels.map(async label => {
+    const base = { label, active: label === active };
+    try {
+      const login = await resolveCodexLogin(label);
+      if (login) {
+        const response = await fetch('https://chatgpt.com/backend-api/wham/usage', {
+          headers: { Authorization: 'Bearer ' + login.accessToken,
+            ...(login.accountId ? { 'ChatGPT-Account-Id': login.accountId } : {}) },
+          signal: AbortSignal.timeout(8000), redirect: 'error',
+        });
+        if (response.ok) return { ...base, ...quotaWindows((await response.json() as any).rate_limit) };
+        await response.body?.cancel();
+        return { ...base, left: null, detail: 'HTTP ' + response.status };
+      }
+    } catch { /* A failed lookup must not hide other subscriptions. */ }
+    return { ...base, left: null, detail: '' };
+  }));
 }

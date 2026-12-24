@@ -34,8 +34,10 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     envKey: 'DEEPSEEK_API_KEY',
     signupUrl: 'https://platform.deepseek.com/api_keys',
     models: [
-      { id: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash', speed: 'Fast', contextWindow: 1_000_000 },
+      { id: 'deepseek-flash', label: 'DeepSeek V4.1 Flash 1214', speed: 'Fast · current', contextWindow: 1_000_000 },
+      { id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash 1214 (alias)', speed: 'Fast', contextWindow: 1_000_000 },
       { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro', speed: 'Powerful', contextWindow: 1_000_000 },
+      { id: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash (legacy route)', speed: 'Fast', contextWindow: 1_000_000 },
       // Vision + reasoning. Experimental build, so the context window is the
       // conservative documented figure rather than flash's 1M. Note it spends
       // completion budget on reasoning tokens before emitting any content — a
@@ -167,10 +169,9 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     envKey: 'CEREBRAS_API_KEY',
     signupUrl: 'https://cloud.cerebras.ai',
     models: [
-      { id: 'cerebras/llama-3.3-70b', label: 'Llama 3.3 70B (Ultra-fast free)', speed: 'Ultra-fast · free', contextWindow: 128_000 },
-      { id: 'cerebras/llama3.1-8b', label: 'Llama 3.1 8B (Instant free)', speed: 'Instant · free', contextWindow: 128_000 },
-      { id: 'cerebras/deepseek-r1-distill-llama-70b', label: 'DeepSeek R1 70B (Free reasoning)', speed: 'Reasoning · free', contextWindow: 128_000 },
-      { id: 'cerebras/gpt-oss-120b', label: 'GPT OSS 120B (Free)', speed: 'Powerful · free', contextWindow: 128_000 },
+      { id: 'cerebras/gpt-oss-120b', label: 'GPT OSS 120B (Cerebras)', speed: 'Powerful · free', contextWindow: 128_000 },
+      { id: 'cerebras/inkling-2-small', label: 'Inkling 2 Small (Cerebras)', speed: 'Fast · free', contextWindow: 128_000 },
+      { id: 'cerebras/qwen-3.8-27b', label: 'Qwen3.8 27B (Cerebras)', speed: 'Fast · free', contextWindow: 128_000 },
     ],
   },
   {
@@ -207,25 +208,44 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     envKey: 'OPENCODE_API_KEY',
     signupUrl: 'https://opencode.ai',
     models: [
-      { id: 'opencode/big-pickle', label: 'Big Pickle (free)', speed: 'Powerful · free', contextWindow: 128_000 },
-      { id: 'opencode/mimo-v2.5-free', label: 'MiMo V2.5 (free)', speed: 'Fast · free', contextWindow: 128_000 },
-      { id: 'opencode/nemotron-3-ultra-free', label: 'Nemotron 3 Ultra (free)', speed: 'Powerful · free', contextWindow: 128_000 },
-      { id: 'opencode/hy3-free', label: 'HY3 (free)', speed: 'Fast · free', contextWindow: 128_000 },
-      { id: 'opencode/gpt-5.4', label: 'GPT-5.4', speed: 'Powerful · paid', contextWindow: 400_000 },
-      { id: 'opencode/claude-sonnet-5', label: 'Claude Sonnet 5', speed: 'Powerful · paid', contextWindow: 200_000 },
+      { id: 'opencode/big-pickle', label: 'Big Pickle (free)', speed: 'Powerful · free', contextWindow: 200_000 },
+      { id: 'opencode/deepseek-v4.1-flash-free', label: 'DeepSeek V4.1 Flash 1214 (free)', speed: 'Fast · free', contextWindow: 200_000 },
+      { id: 'opencode/mimo-v2.6-flash-free', label: 'MiMo V2.6 Flash (free)', speed: 'Fast · free', contextWindow: 200_000 },
+      { id: 'opencode/flint-v1.1-free', label: 'Flint 1.1 (free)', speed: 'Free', contextWindow: 262_144 },
+      { id: 'opencode/hy4-flash-free', label: 'HY4 Flash (free)', speed: 'Fast · free', contextWindow: 1_048_576 },
+      { id: 'opencode/iceman-free', label: 'Iceman (free)', speed: 'Free', contextWindow: 262_144 },
+      { id: 'opencode/deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash 1214', speed: 'Fast · 1M', contextWindow: 1_000_000 },
+      { id: 'opencode/deepseek-v4.1-flash-fast', label: 'DeepSeek V4.1 Flash 1214 Fast', speed: 'Faster · 1M', contextWindow: 1_000_000 },
+      { id: 'opencode/deepseek-v4.1-flash-ultra-fast', label: 'DeepSeek V4.1 Flash 1214 Ultra Fast', speed: 'Fastest · 1M', contextWindow: 1_000_000 },
+      { id: 'opencode/deepseek-v4-pro', label: 'DeepSeek V4 Pro', speed: 'Powerful · 1M', contextWindow: 1_000_000 },
+      { id: 'opencode/claude-sonnet-5-5', label: 'Claude Sonnet 5.5', speed: 'Powerful · 1M', contextWindow: 1_000_000 },
+      { id: 'opencode/gpt-5.6-luna', label: 'GPT-5.6 Luna', speed: 'Powerful', contextWindow: 1_050_000 },
+      { id: 'opencode/kimi-k3.1-pro', label: 'Kimi K3.1 Pro', speed: 'Powerful · long context', contextWindow: 1_048_576 },
+      { id: 'opencode/glm-5.3', label: 'GLM-5.3', speed: 'Powerful · 1M', contextWindow: 1_000_000 },
     ],
   },
   {
     // Same gateway, separate subscription and key. Kept distinct so a Go
     // subscription's balance problems don't read as a broken Zen key.
     name: 'OpenCode Go',
-    baseUrl: 'https://opencode.ai/zen/v1',
+    baseUrl: 'https://opencode.ai/zen/go/v1',
     envKey: 'OPENCODE_GO_API_KEY',
     signupUrl: 'https://opencode.ai',
     models: [
-      { id: 'go-anthropic/claude-sonnet-5', label: 'Claude Sonnet 5', speed: 'Powerful', contextWindow: 200_000 },
-      { id: 'go-anthropic/claude-haiku-4-5', label: 'Claude Haiku 4.5', speed: 'Fast', contextWindow: 200_000 },
-      { id: 'go-anthropic/claude-opus-5', label: 'Claude Opus 5', speed: 'Powerful', contextWindow: 200_000 },
+      { id: 'go-anthropic/deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash 1214 (Go)', speed: 'Fast · 1M · agentic', contextWindow: 1_000_000 },
+      { id: 'go-anthropic/deepseek-v4.1-flash-fast', label: 'DeepSeek V4.1 Flash 1214 Fast (Go)', speed: 'Faster · 1M', contextWindow: 1_000_000 },
+      { id: 'go-anthropic/deepseek-v4-pro', label: 'DeepSeek V4 Pro (Go)', speed: 'Powerful · 1M', contextWindow: 1_000_000 },
+      { id: 'go-anthropic/glm-5.4', label: 'GLM-5.4 (Go)', speed: 'Powerful · coding', contextWindow: 1_000_000 },
+      { id: 'go-anthropic/glm-5.3', label: 'GLM-5.3 (Go)', speed: 'Balanced · coding', contextWindow: 1_000_000 },
+      { id: 'go-anthropic/glm-5.3-flash', label: 'GLM-5.3 Flash (Go)', speed: 'Fast', contextWindow: 1_000_000 },
+      { id: 'go-anthropic/kimi-k3.1-pro', label: 'Kimi K3.1 Pro (Go)', speed: 'Powerful · long context', contextWindow: 1_048_576 },
+      { id: 'go-anthropic/claude-haiku-5-5', label: 'Claude Haiku 5.5 (Go)', speed: 'Fast', contextWindow: 1_000_000 },
+      { id: 'go-anthropic/gpt-6-luna', label: 'GPT-6 Luna (Go)', speed: 'Powerful', contextWindow: 1_050_000 },
+      { id: 'go-anthropic/gemini-4-argon', label: 'Gemini 4 Argon (Go)', speed: 'Powerful', contextWindow: 1_048_576 },
+      { id: 'go-anthropic/qwen3.8-max', label: 'Qwen3.8 Max (Go)', speed: 'Powerful', contextWindow: 1_000_000 },
+      { id: 'go-anthropic/minimax-m4', label: 'MiniMax M4 (Go)', speed: 'Powerful · agentic', contextWindow: 1_000_000 },
+      { id: 'go-anthropic/hy4', label: 'HY4 (Go)', speed: 'Balanced', contextWindow: 1_048_576 },
+      { id: 'go-anthropic/subq-savant-1.4-free', label: 'SubQ Savant 1.4 (Go free)', speed: 'Free · long context', contextWindow: 4_194_304 },
     ],
   },
   {
@@ -266,6 +286,22 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
       { id: 'qwen-long', label: 'Qwen Long', speed: 'Long context · 1M', contextWindow: 1_000_000 },
       { id: 'qwen2.5-coder-32b-instruct', label: 'Qwen 2.5 Coder 32B', speed: 'Powerful · code', contextWindow: 128_000 },
       { id: 'qwen2.5-72b-instruct', label: 'Qwen 2.5 72B', speed: 'Powerful · general', contextWindow: 128_000 },
+    ],
+  },
+  {
+    // chat.qwen.ai Plus/Pro subscription — Qwen Code OAuth, no API key.
+    // `aura login qwen` (device flow) or an existing `qwen` CLI login at
+    // ~/.qwen/oauth_creds.json. Same Alibaba Qwen vendor as DashScope above.
+    name: 'Qwen Code (Subscription)',
+    baseUrl: 'https://api.qwen.ai/compatible-mode/v1',
+    envKey: null,
+    signupUrl: 'https://chat.qwen.ai/?memberPlan=qwen_code&entry=qwen_code&paywallScene=cli',
+    models: [
+      { id: 'qwen-oauth/qwen3.8-max', label: 'Qwen3.8 Max (subscription)', speed: 'Powerful · 1M', contextWindow: 1_000_000 },
+      { id: 'qwen-oauth/qwen3.8-flash', label: 'Qwen3.8 Flash (subscription)', speed: 'Fast · 1M', contextWindow: 1_000_000 },
+      { id: 'qwen-oauth/qwen4-max', label: 'Qwen4 Max (subscription)', speed: 'Powerful · 1M', contextWindow: 1_000_000 },
+      { id: 'qwen-oauth/qwen3-coder-plus', label: 'Qwen3 Coder Plus (subscription)', speed: 'Code · 128k', contextWindow: 128_000 },
+      { id: 'qwen-oauth/qwen3-max', label: 'Qwen3 Max (subscription)', speed: 'Reasoning · 128k', contextWindow: 128_000 },
     ],
   },
   {
@@ -481,6 +517,16 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     envKey: null, // No API key needed
     signupUrl: 'https://ollama.com',
     models: [], // Auto-detect from running Ollama instance
+  },
+  {
+    name: 'OVHcloud AI Endpoints',
+    baseUrl: 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1',
+    envKey: 'OVH_AI_ENDPOINTS_ACCESS_TOKEN',
+    signupUrl: 'https://www.ovhcloud.com/en/public-cloud/ai-endpoints/',
+    models: [
+      { id: 'ovhcloud/gpt-oss-120b', label: 'GPT OSS 120B (OVHcloud)', speed: 'Flagship', contextWindow: 128_000 },
+      { id: 'ovhcloud/gpt-oss-20b', label: 'GPT OSS 20B (OVHcloud)', speed: 'Fast', contextWindow: 128_000 },
+    ],
   },
   {
     name: 'Cloudflare Workers AI',

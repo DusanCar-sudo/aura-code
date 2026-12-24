@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { resolveInRoot, PathJailError } from '../safety/path-jail.js';
+import { resolveToolPath, PathJailError } from '../safety/path-jail.js';
 
 export interface EditFileInput {
   path: string;
@@ -10,7 +10,7 @@ export interface EditFileInput {
 
 export function editFile(input: EditFileInput, cwd: string): string {
   let filePath: string;
-  try { filePath = resolveInRoot(cwd, input.path); }
+  try { filePath = resolveToolPath(cwd, input.path); }
   catch (e) { if (e instanceof PathJailError) return `Error: ${e.message}`; throw e; }
 
   if (!fs.existsSync(filePath)) {

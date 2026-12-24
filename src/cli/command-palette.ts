@@ -8,7 +8,7 @@
  */
 import { TEXT, TEXT_DIM, RUBY_ACCENT, CHROME } from './diamond.js';
 import { loadAllPlugins } from '../plugins/loader.js';
-import { loadProjectSkills, type ProjectSkill } from '../plugins/project-skills.js';
+import { loadAvailableSkills, type ProjectSkill } from '../plugins/project-skills.js';
 import type { LoadedPlugin } from '../plugins/types.js';
 import type { WorkflowState } from '../workflows/types.js';
 
@@ -20,6 +20,7 @@ export interface PaletteCommand {
   label: string;    // e.g. "Switch model"
   description: string; // e.g. "Interactive model selector"
   category: string; // e.g. "Model / API"
+  skillPath?: string;
 }
 
 /**
@@ -57,7 +58,7 @@ export const PALETTE_COMMANDS: PaletteCommand[] = [
   { id: '/login', label: 'OAuth login', description: 'Sign in with Google, ChatGPT, Claude, or Meta (no API key)', category: 'Model / API' },
   { id: '/apikey', label: 'Set API key', description: 'Set API key for session', category: 'Model / API' },
   { id: '/effort', label: 'Reasoning effort', description: 'Show or set the effort rung for this model', category: 'Model / API' },
-  { id: '/skills', label: 'List skills', description: 'Skills the agent can route to', category: 'Model / API' },
+  { id: '/skills', label: 'Browse skills', description: 'Browse project and shared skills', category: 'Model / API' },
   // Workflows
   { id: '/workflows', label: 'List workflows', description: 'All saved workflows', category: 'Workflows' },
   { id: '/workflow', label: 'Create workflow', description: 'Multi-step workflow', category: 'Workflows' },
@@ -180,9 +181,9 @@ export function buildHelpCommands(projectRoot?: string, sources: HelpCommandSour
   } catch { /* plugins are an enhancement — built-ins already listed */ }
   if (projectRoot) {
     try {
-      const skills = sources.projectSkills ?? loadProjectSkills(projectRoot);
-      for (const s of skills) push({ id: `/${s.name}`, label: s.name, description: s.description, category: 'Project' });
-    } catch { /* same tolerance as loadProjectSkills itself */ }
+      const skills = sources.projectSkills ?? loadAvailableSkills(projectRoot);
+      for (const s of skills) push({ id: `/${s.name}`, label: s.name, description: s.description, category: s.source === 'shared' ? 'Shared skills' : 'Project', skillPath: s.path });
+    } catch { /* same tolerance as loadAvailableSkills itself */ }
   }
   try {
     for (const w of sources.workflows ?? []) {
@@ -299,6 +300,11 @@ export function renderPalette(
  * user's now.
  */
 export function slashSuggestions(buffer: string, commands: PaletteCommand[] = PALETTE_COMMANDS): PaletteCommand[] {
+  if (buffer.startsWith('/skills ')) {
+    const query = buffer.slice('/skills '.length).trim().toLowerCase();
+    return commands.filter(cmd => cmd.skillPath &&
+      `${cmd.label} ${cmd.description}`.toLowerCase().includes(query));
+  }
   if (!buffer.startsWith('/') || /\s/.test(buffer)) return [];
   const q = buffer.slice(1).toLowerCase();
   const seen = new Set<string>();

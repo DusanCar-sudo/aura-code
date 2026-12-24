@@ -192,14 +192,32 @@ async function fetchOpenRouterModels(limit: number): Promise<ModelEntry[]> {
  * Call once at startup (fire-and-forget, see index.ts). Safe to call
  * again later to refresh (e.g. a future refresh REPL command).
  */
+async function fetchCompatProviderModels(providerId: string, providerName: string): Promise<ModelEntry[]> {
+  const cfg = OPENAI_COMPAT_MODELS[providerId];
+  if (!cfg) return [];
+  const live = await fetchOpenAICompatModels(cfg);
+  return live.map((m) => ({
+    id: m.id,
+    name: m.name ?? m.id,
+    provider: providerName,
+    speed: m.free ? 'Free · live' : 'Live',
+  }));
+}
+
 export async function refreshLiveModels(openRouterLimit = 8): Promise<void> {
-  const [anthropic, openai, google, openrouter] = await Promise.all([
+  const [anthropic, openai, google, openrouter, opencodeZen, opencodeGo, cerebras] = await Promise.all([
     fetchAnthropicModels(),
     fetchOpenAIModels(),
     fetchGoogleModels(),
     fetchOpenRouterModels(openRouterLimit),
+    fetchCompatProviderModels('opencode-zen', 'OpenCode Zen'),
+    fetchCompatProviderModels('opencode-go', 'OpenCode Go'),
+    fetchCompatProviderModels('cerebras', 'Cerebras'),
   ]);
-  liveModelsCache = [...anthropic, ...openai, ...google, ...openrouter];
+  liveModelsCache = [
+    ...anthropic, ...openai, ...google, ...openrouter,
+    ...opencodeZen, ...opencodeGo, ...cerebras,
+  ];
 }
 
 // ─── Per-provider live fetching for the two-level :provider selector ────────
@@ -216,12 +234,21 @@ export interface LiveModel {
  * `prefix` is the routing prefix createProvider expects; empty string for
  * families the factory pattern-matches on the bare id (gpt-*, glm-*, …).
  */
-const OPENAI_COMPAT_MODELS: Record<string, { base: string; envKey: string; prefix: string; exclude?: RegExp }> = {
+type CompatModelCfg = {
+  base: string;
+  envKey: string;
+  prefix: string;
+  exclude?: RegExp;
+  /** /models is public; retry without auth when a stale key returns 401/403. */
+  publicCatalog?: boolean;
+};
+
+const OPENAI_COMPAT_MODELS: Record<string, CompatModelCfg> = {
   deepseek:       { base: 'https://api.deepseek.com/v1',    envKey: 'DEEPSEEK_API_KEY', prefix: 'deepseek/' },
   openai:         { base: 'https://api.openai.com/v1',      envKey: 'OPENAI_API_KEY',   prefix: '', exclude: OPENAI_EXCLUDE },
   glm:            { base: 'https://api.z.ai/api/paas/v4',   envKey: 'ZHIPU_API_KEY',    prefix: '' },
-  'opencode-zen': { base: 'https://opencode.ai/zen/v1',     envKey: 'OPENCODE_API_KEY',    prefix: 'zen/',          exclude: /embed|transcribe|image|video/i },
-  'opencode-go':  { base: 'https://opencode.ai/zen/go/v1',  envKey: 'OPENCODE_GO_API_KEY', prefix: 'go-anthropic/', exclude: /embed|transcribe|image|video/i },
+  'opencode-zen': { base: 'https://opencode.ai/zen/v1',     envKey: 'OPENCODE_API_KEY',    prefix: 'zen/',          exclude: /embed|transcribe|image|video|decision/i, publicCatalog: true },
+  'opencode-go':  { base: 'https://opencode.ai/zen/go/v1',  envKey: 'OPENCODE_GO_API_KEY', prefix: 'go-anthropic/', exclude: /embed|transcribe|image|video|decision/i, publicCatalog: true },
   fireworks:      { base: 'https://api.fireworks.ai/inference/v1', envKey: 'FIREWORKS_API_KEY', prefix: 'fireworks/' },
   qwen:           { base: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', envKey: 'DASHSCOPE_API_KEY', prefix: 'qwen/' },
   minimax:        { base: 'https://api.minimax.io/v1',      envKey: 'MINIMAX_API_KEY',   prefix: 'minimax/' },
@@ -245,14 +272,18 @@ const OPENAI_COMPAT_MODELS: Record<string, { base: string; envKey: string; prefi
   meta:           { base: 'https://api.llama.com/compat/v1',  envKey: 'LLAMA_API_KEY',  prefix: 'meta/' },
 };
 
-async function fetchOpenAICompatModels(cfg: { base: string; envKey: string; prefix: string; exclude?: RegExp }): Promise<LiveModel[]> {
+async function fetchOpenAICompatModels(cfg: CompatModelCfg): Promise<LiveModel[]> {
   const key = getApiKey(cfg.envKey);
-  if (!key) return [];
+  if (!key && !cfg.publicCatalog) return [];
   const base = process.env[cfg.envKey.replace(/_API_KEY$/, '_BASE_URL')] ?? cfg.base;
-  const r = await fetch(`${base}/models`, {
-    headers: { Authorization: `Bearer ${key}` },
+  const request = (token?: string) => fetch(`${base}/models`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
+  let r = await request(key ?? undefined);
+  if (!r.ok && key && (r.status === 401 || r.status === 403) && cfg.publicCatalog) {
+    r = await request(undefined);
+  }
   if (!r.ok) return [];
   const d = await r.json() as { data?: { id: string }[] };
   return (d.data ?? [])
@@ -425,14 +456,15 @@ export interface ProviderEntry {
   envKey?: string;       // env var that proves it's configured
   liveFetch?: boolean;   // true = call fetchLiveModels(id)
   /** Subscription login family offered beside the API key, if any. */
-  loginFamily?: 'google' | 'anthropic' | 'codex' | 'meta';
+  loginFamily?: 'google' | 'anthropic' | 'codex' | 'meta' | 'qwen';
 }
 
 export const PROVIDER_LIST: ProviderEntry[] = [
-  { id: 'deepseek',     name: 'DeepSeek',                  desc: 'V3, R1, coder — direct API',                    envKey: 'DEEPSEEK_API_KEY',    liveFetch: true },
+  { id: 'deepseek',     name: 'DeepSeek',                  desc: 'V4.1 Flash 1214, V4 Pro — direct API',          envKey: 'DEEPSEEK_API_KEY',    liveFetch: true },
   { id: 'nexrouter',    name: 'NexRouter',                 desc: 'Pay-per-use aggregator',                  envKey: 'NEXROUTER_API_KEY',   liveFetch: true },
   { id: 'openrouter',   name: 'OpenRouter',                desc: 'Pay-per-use aggregator, free models available',  envKey: 'OPENROUTER_API_KEY',  liveFetch: true },
   { id: 'qwen',         name: 'Qwen Cloud / DashScope',    desc: 'Qwen + multi-provider',                         envKey: 'DASHSCOPE_API_KEY',   liveFetch: true },
+  { id: 'qwen-oauth',   name: 'Qwen Code (Subscription)',  desc: 'chat.qwen.ai Plus/Pro sign-in, no API key',       loginFamily: 'qwen' },
   { id: 'minimax',      name: 'MiniMax',                   desc: 'Global, OAuth Coding Plan & China',             envKey: 'MINIMAX_API_KEY',     liveFetch: true },
   { id: 'kimi',         name: 'Kimi / Moonshot',           desc: 'Coding Plan, global & China endpoints',         envKey: 'MOONSHOT_API_KEY',    liveFetch: true },
   { id: 'ollama',       name: 'Ollama (local)',             desc: 'Local models on your GPU — free',               liveFetch: true },
@@ -442,6 +474,7 @@ export const PROVIDER_LIST: ProviderEntry[] = [
   { id: 'groq',         name: 'Groq',                      desc: 'Very fast inference',                           envKey: 'GROQ_API_KEY',        liveFetch: true },
   { id: 'nvidia',       name: 'NVIDIA NIM',                desc: 'Nemotron models via build.nvidia.com',          envKey: 'NVIDIA_API_KEY',      liveFetch: true },
   { id: 'fpt',          name: 'FPT Cloud AI',              desc: 'Marketplace: DeepSeek, GLM, Qwen, Gemma, GPT-OSS',  envKey: 'FPT_API_KEY',         liveFetch: true },
+  { id: 'ovhcloud', name: 'OVHcloud AI Endpoints', desc: 'OpenAI-compatible chat', envKey: 'OVH_AI_ENDPOINTS_ACCESS_TOKEN', liveFetch: false },
   { id: 'cloudflare',   name: 'Cloudflare Workers AI',     desc: 'Workers AI OpenAI-compatible endpoint',             envKey: 'CLOUDFLARE_API_TOKEN', liveFetch: false },
   { id: 'byteplus',     name: 'BytePlus ModelArk',         desc: 'DeepSeek V4 Flash/Pro GA, Seed, Kimi',          envKey: 'ARK_API_KEY',         liveFetch: true },
   { id: 'anthropic',    name: 'Anthropic',                 desc: 'Claude — API key or Claude sign-in',            envKey: 'ANTHROPIC_API_KEY',   liveFetch: true, loginFamily: 'anthropic' },

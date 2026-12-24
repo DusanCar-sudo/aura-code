@@ -38,6 +38,7 @@ import * as fs from 'fs';
 import * as crypto from 'crypto';
 import type { LLMProvider, HistoryMessage, ToolCall, ToolResult } from '../providers/types.js';
 import { selectTools, selectToolsWithEviction, executeTool } from '../tools/index.js';
+import { guardSkillInput, skillConfirmation } from '../tools/skills.js';
 import { resolveConnectCommand } from '../tools/mcp.js';
 import { PermissionSystem } from '../safety/permissions.js';
 import { confirm } from '../safety/permissions.js';
@@ -48,8 +49,9 @@ import { buildSystemPrompt, buildLiteSystemPrompt } from './system-prompt.js';
 const LITE_TOOLSET = [
   'read_file', 'list_dir', 'edit_file', 'write_file', 'search_code',
   'run_shell', 'run_tests', 'web_fetch', 'web_search', 'image_read',
+  'skills_list', 'skill_view', 'skill_manage',
 ];
-import { buildTaskGuidance, TASK_GUIDANCE_DELIMITER } from './task-guidance.js';
+import { buildTaskGuidance, taskSkillContext, skillInstructions, TASK_GUIDANCE_DELIMITER } from './task-guidance.js';
 import type { ProjectContext } from './context.js';
 import type { Display } from '../cli/display.js';
 import { sessionStore, type TurnUsage } from './session-store.js';
@@ -640,26 +642,22 @@ export async function runAgentLoop(opts: LoopOptions): Promise<LoopResult> {
   const profile = getLoopProfile(opts.maxTurns);
   const pricingModel = opts.pricingModel ?? provider.model;
 
-  // Lite mode: local small-context providers get a trimmed system prompt, no
-  // kickoff guidance, and a core-only toolset — a ~40k-token first turn is
+  // Lite mode: local small-context providers get a trimmed system prompt,
+  // skill hints and a core-only toolset — a ~40k-token first turn is
   // fatal for 1B-class models. AURA_NO_LITE=1 opts back into the full payload.
   const liteMode = !opts.systemPromptOverride
     && process.env.AURA_NO_LITE !== '1'
     && (/lm ?studio|ollama|archimedes|llama|\blocal\b/i.test(provider.name)
       || /^(lmstudio|local|ollama)\//i.test(provider.model ?? ''));
   if (liteMode && !opts.allowedTools) opts.allowedTools = LITE_TOOLSET;
-  const system = opts.systemPromptOverride ?? (liteMode
+  const basePrompt = opts.systemPromptOverride ?? (liteMode
     ? buildLiteSystemPrompt(context, provider.name)
     : buildSystemPrompt(context, provider.name));
-  // Task-derived guidance (domain expertise, conditional plugin skills) rides
-  // on the kickoff user message rather than the system prompt — see
-  // task-guidance.ts. Skipped when the caller owns the prompt (orchestration
-  // specialists), whose tasks were never the source of these blocks. The
-  // history copy only is wrapped: the caller's `task` string stays clean for
-  // display, tools gating and budget messages, and selectTools() re-gates on
-  // this message below via stripTaskGuidance-cleaned history.
-  const useDefaultPrompt = !opts.systemPromptOverride;
-  const guidance = useDefaultPrompt && !liteMode ? buildTaskGuidance(task) : '';
+  const canView = !opts.allowedTools || opts.allowedTools.includes('skill_view');
+  const canLearn = permissions.getLevel() !== 'read-only' && (!opts.allowedTools || opts.allowedTools.includes('skill_manage'));
+  const system = basePrompt + (canView ? skillInstructions(canLearn) : '');
+  const skills = canView ? taskSkillContext(task, context.root) : { metadata: '', references: '' };
+  const guidance = buildTaskGuidance(task, context.root, !opts.systemPromptOverride && !liteMode, false) + skills.metadata;
   const kickoffContent = guidance
     ? `${finalTask}${TASK_GUIDANCE_DELIMITER}${guidance}`
     : finalTask;
@@ -686,7 +684,7 @@ export async function runAgentLoop(opts: LoopOptions): Promise<LoopResult> {
   display.agentThinking();
 
   try {
-    return await runLoopBody({ opts, provider, system, history, profile, pricingModel, display, permissions, turns, toolCallCount, usage });
+    return await runLoopBody({ references: skills.references, opts, provider, system, history, profile, pricingModel, display, permissions, turns, toolCallCount, usage });
   } finally {
     display.stopThinking?.();
     clearSpawner();
@@ -694,6 +692,7 @@ export async function runAgentLoop(opts: LoopOptions): Promise<LoopResult> {
 }
 
 interface BodyArgs {
+  references: string;
   opts: LoopOptions;
   provider: LLMProvider;
   system: string;
@@ -709,6 +708,13 @@ interface BodyArgs {
 
 async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
   const { opts, provider, system, history, profile, pricingModel, display, permissions } = args;
+  // No file bodies in saved sessions or the stable system prefix. Project the
+  // active task onto a provider-only copy, including for budget accounting.
+  let activeTask = history[history.length - 1];
+  let references = args.references;
+  const requestHistory = (): HistoryMessage[] => references ? history.map(m =>
+    m === activeTask && m.role === 'user' ? { ...m, content: m.content + references } : m
+  ) : history;
   permissions.newTurn();
   let { turns, toolCallCount, usage } = args;
   const toolCallLog: Array<{ name: string; input: Record<string, unknown> }> = [];
@@ -855,7 +861,11 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
     // steered message counts toward the payload being measured.
     const steered = opts.steering?.drain() ?? [];
     if (steered.length > 0) {
-      history.push({ role: 'user', content: formatSteering(steered) });
+      activeTask = { role: 'user', content: formatSteering(steered) };
+      history.push(activeTask);
+      if (!opts.allowedTools || opts.allowedTools.includes('skill_view')) {
+        references = taskSkillContext(steered.join('\n'), opts.context.root).references;
+      }
       display.steering?.(steered);
       await persist(opts.sessionPath, history);
     }
@@ -876,7 +886,7 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
         // No rollover step: the fact log stays lightweight bullets rather
         // than a growing prose recap, so it doesn't need the dream-store
         // flush the default strategy relies on to bound recap size.
-        const estimated = estimateContextTokens(system, history);
+        const estimated = estimateContextTokens(system, requestHistory());
         const { compacted, metrics } = await compactHistoryTiered(
           history, estimated, provider.model, opts.sessionPath, compactionExtras,
         );
@@ -895,10 +905,10 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
       // times, a further in-place pass would just be lossy recompaction —
       // flush it to the dream store instead (one LLM call) and start clean.
       if (getRecapGeneration(history) >= ROLLOVER_AT_GENERATION) {
-        const beforeTokens = estimateContextTokens(system, history);
+        const beforeTokens = estimateContextTokens(system, requestHistory());
         const { flushed } = await maybeRollover(history, opts.context.root, provider, compactionExtras);
         if (flushed) {
-          const afterTokens = estimateContextTokens(system, history);
+          const afterTokens = estimateContextTokens(system, requestHistory());
           const generation = getRecapGeneration(history);
           health.recordCompaction(beforeTokens, afterTokens, generation);
           display.compactionEvent?.({ beforeTokens, afterTokens, generation, threshold: beforeTokens });
@@ -906,10 +916,10 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
           await persist(opts.sessionPath, history);
         }
       } else {
-        const estimated = estimateContextTokens(system, history);
+        const estimated = estimateContextTokens(system, requestHistory());
         const compacted = compactHistory(history, estimated, provider.model, compactionExtras);
         if (compacted) {
-          const afterTokens = estimateContextTokens(system, history);
+          const afterTokens = estimateContextTokens(system, requestHistory());
           const generation = getRecapGeneration(history);
           health.recordCompaction(estimated, afterTokens, generation);
           display.compactionEvent?.({ beforeTokens: estimated, afterTokens, generation, threshold: estimated });
@@ -925,7 +935,7 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
     // call has already been billed; this stops before it. Costs one
     // tokenizer pass over the same text compaction just measured.
     if (opts.budget) {
-      const projected = opts.budget.wouldExceed(estimateContextTokens(system, history));
+      const projected = opts.budget.wouldExceed(estimateContextTokens(system, requestHistory()));
       if (projected) {
         budgetStop = projected;
         turns--;           // this turn never happened — no call was made
@@ -954,7 +964,8 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
         ? selectToolsWithEviction(opts.task, history, includedTools, lastUsedTurn, turns, evictAfterTurns, evictedTools)
         : selectTools(opts.task, history, includedTools);
       if (allowedToolNames) tools = tools.filter(t => allowedToolNames.has(t.name));
-      const stream = provider.stream(system, history, tools);
+      if (permissions.getLevel() === 'read-only') tools = tools.filter(t => t.name !== 'skill_manage');
+      const stream = provider.stream(system, requestHistory(), tools);
       streamLoop: for await (const chunk of stream) {
         switch (chunk.type) {
           case 'text':
@@ -1050,7 +1061,7 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
     if (finalResponse === null && (responseText.length > 0 || responseToolCalls.length > 0)) {
       // Only the LoopResult rollup and the session budget — not turnUsage,
       // which is documented as coming straight from API responses.
-      const estIn = estimateContextTokens(system, history);
+      const estIn = estimateContextTokens(system, requestHistory());
       const estOut = Math.ceil(responseText.length / 4);
       usage.inputTokens += estIn;
       usage.outputTokens += estOut;
@@ -1266,6 +1277,7 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
       break;
     }
 
+    for (const call of responseToolCalls) call.input = guardSkillInput(call.name, call.input);
     const assistantMsg: HistoryMessage = {
       role: 'assistant',
       content: responseText,
@@ -1326,7 +1338,11 @@ async function runLoopBody(args: BodyArgs): Promise<LoopResult> {
        *  caching below never see them. */
       let resultImages: string[] | undefined;
       try {
-        const perm = permissions.check(call.name, call.input);
+        const perm = call.name === 'skill_manage' && call.input.blocked
+          ? { allowed: false, reason: 'Remove credentials from this procedure.' }
+          : allowedToolNames && !allowedToolNames.has(call.name)
+          ? { allowed: false, reason: 'Tool not enabled for this agent' }
+          : permissions.check(call.name, call.input);
         if (!perm.allowed) {
           display.toolBlocked(call.name, perm.reason ?? 'not permitted');
           toolResults.push({ id: call.id, name: call.name, content: `Blocked: ${perm.reason}`, isError: true });
@@ -1785,6 +1801,7 @@ function logTokenUsage(root: string, entry: TokenLogEntry): void {
 function formatCallForConfirmation(call: ToolCall): string {
   if (call.name === 'run_shell') return `$ ${call.input.command}`;
   if (call.name === 'write_file') return `overwrite ${call.input.path}`;
+  if (call.name === 'skill_manage') return skillConfirmation(call.input);
   if (call.name === 'web_fetch') return `fetch ${call.input.method ?? 'GET'} ${call.input.url}`;
   if (call.name === 'mcp' && call.input.action === 'connect') {
     // Name-only connects resolve through ~/.aura/mcp.json — show that command,

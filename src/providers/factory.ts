@@ -5,7 +5,7 @@ import { OpenAICompatibleProvider } from './openai-compatible.js';
 import { GoogleProvider } from './google.js';
 import { CodexProvider } from './codex.js';
 import { GoogleCodeAssistProvider } from './google-code-assist.js';
-import { hasLoginFor, resolveNousLogin, resolveMetaLogin } from './login-auth.js';
+import { hasLoginFor, resolveNousLogin, resolveMetaLogin, resolveQwenLogin } from './login-auth.js';
 import { getApiKey, getEnv } from '../util/env.js';
 import type { ProviderDef } from '../config/project-config.js';
 import { getLiveModels } from './live-models.js';
@@ -407,7 +407,9 @@ function buildFromDescriptor(
     ? async () => (await resolveNousLogin())?.token
     : !apiKey && descriptor.loginAuth === 'meta'
       ? async () => (await resolveMetaLogin())?.accessToken
-      : undefined;
+      : !apiKey && descriptor.loginAuth === 'qwen'
+        ? async () => (await resolveQwenLogin())?.accessToken
+        : undefined;
 
   return new OpenAICompatibleProvider({
     ...config,
@@ -533,13 +535,23 @@ export const KNOWN_MODELS: { id: string; name: string; provider: string; speed: 
   // /models but generateContent answers 404 "no longer available to new users".
 
   // ── DeepSeek ─────────────────────────────────────────────────────────────
+  { id: 'deepseek-flash',             name: 'DeepSeek V4.1 Flash 1214', provider: 'DeepSeek', speed: 'Fast · 1M context · current' },
+  { id: 'deepseek-v4.1-flash',        name: 'DeepSeek V4.1 Flash 1214 (alias)', provider: 'DeepSeek', speed: 'Fast · 1M context' },
+  { id: 'deepseek-v4-pro',            name: 'DeepSeek V4 Pro',    provider: 'DeepSeek', speed: 'Powerful · 1M context' },
   { id: 'deepseek/deepseek-chat',     name: 'DeepSeek Chat (V3)', provider: 'DeepSeek', speed: 'Powerful · fast' },
   { id: 'deepseek/deepseek-reasoner', name: 'DeepSeek Reasoner (R1)', provider: 'DeepSeek', speed: 'Reasoning · flagship' },
-  { id: 'deepseek-v4-pro',            name: 'DeepSeek V4 Pro',    provider: 'DeepSeek', speed: 'Powerful · 1M context' },
-  { id: 'deepseek-v4-flash',          name: 'DeepSeek V4 Flash',  provider: 'DeepSeek', speed: 'Fast · 1M context' },
+  { id: 'deepseek-v4-flash',          name: 'DeepSeek V4 Flash (legacy route)', provider: 'DeepSeek', speed: 'Legacy · served by V4.1 Flash' },
   { id: 'deepseek-v4-flash-vision-exp', name: 'DeepSeek V4 Flash Vision (exp)', provider: 'DeepSeek', speed: 'Vision · reasoning' },
 
-  // ── Qwen (DashScope Cloud API) ───────────────────────────────────────────
+  // ── Qwen (DashScope Cloud API, PAYG sk- key) ─────────────────────────────
+  // Dec 2026 Singapore catalogue: qwen3.7-plus / qwen3.8-flash / qwen3.8-max /
+  // qwen4-max still carry the 1M-token new-user free quota; legacy ids
+  // (qwen-plus, qwen3-coder-*, …) lost theirs on 2026-10-29 but stay listed
+  // for funded PAYG accounts served by the workspace catalog.
+  { id: 'qwen/qwen3.8-max',                name: 'Qwen3.8 Max',        provider: 'Qwen', speed: 'Powerful · flagship · free quota' },
+  { id: 'qwen/qwen4-max',                  name: 'Qwen4 Max',          provider: 'Qwen', speed: 'Powerful · free quota' },
+  { id: 'qwen/qwen3.7-plus',               name: 'Qwen3.7 Plus',       provider: 'Qwen', speed: 'Balanced · free quota' },
+  { id: 'qwen/qwen3.8-flash',              name: 'Qwen3.8 Flash',      provider: 'Qwen', speed: 'Fast · free quota' },
   { id: 'qwen/qwen3-coder-plus',           name: 'Qwen3 Coder Plus',   provider: 'Qwen', speed: 'Powerful · code flagship' },
   { id: 'qwen/qwen3-coder-flash',          name: 'Qwen3 Coder Flash',  provider: 'Qwen', speed: 'Fastest · code' },
   { id: 'qwen/qwen3-max',                  name: 'Qwen3 Max',          provider: 'Qwen', speed: 'Reasoning · flagship' },
@@ -618,6 +630,8 @@ export const KNOWN_MODELS: { id: string; name: string; provider: string; speed: 
   { id: 'fpt/GLM-5.2', name: 'GLM-5.2 (FPT)', provider: 'FPT Cloud AI', speed: 'Powerful · marketplace' },
 
   // ── Cloudflare Workers AI ────────────────────────────────────────────────
+  { id: 'ovhcloud/gpt-oss-120b', name: 'GPT OSS 120B (OVHcloud)', provider: 'OVHcloud AI Endpoints', speed: 'Flagship' },
+  { id: 'ovhcloud/gpt-oss-20b', name: 'GPT OSS 20B (OVHcloud)', provider: 'OVHcloud AI Endpoints', speed: 'Fast' },
   { id: 'cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast', name: 'Llama 3.3 70B (Cloudflare)', provider: 'Cloudflare Workers AI', speed: 'Fast · Workers AI' },
 
   // ── BytePlus ModelArk ────────────────────────────────────────────────────
@@ -649,44 +663,81 @@ export const KNOWN_MODELS: { id: string; name: string; provider: string; speed: 
   // ── Kilo Code ────────────────────────────────────────────────────────────
   { id: 'kilocode/auto', name: 'Kilo Auto', provider: 'Kilo Code', speed: 'Auto-routed' },
 
-  // ── Alibaba Cloud Coding Plan ────────────────────────────────────────────
-  { id: 'alibaba/qwen3-coder-plus', name: 'Qwen3 Coder Plus (Alibaba Plan)', provider: 'Alibaba', speed: 'Powerful · Coding Tier' },
-  { id: 'alibaba/qwen-max',          name: 'Qwen Max (Alibaba Plan)',          provider: 'Alibaba', speed: 'Powerful · Coding Tier' },
+  // ── Alibaba Cloud Coding Plan (sk-sp- plan key, coding-intl endpoint) ────
+  // Exact Intl Coding Plan model IDs (Dec 2026); Token Plan keys use the
+  // same ids at the token-plan endpoint via ALIBABA_BASE_URL.
+  { id: 'alibaba/qwen3.7-plus', name: 'Qwen3.7 Plus (Alibaba Plan)', provider: 'Alibaba', speed: 'Powerful · Coding Tier' },
+  { id: 'alibaba/qwen3.6-plus', name: 'Qwen3.6 Plus (Alibaba Plan)', provider: 'Alibaba', speed: 'Balanced · Coding Tier' },
+  { id: 'alibaba/qwen3.5-plus', name: 'Qwen3.5 Plus (Alibaba Plan)', provider: 'Alibaba', speed: 'Fast · Coding Tier' },
+  { id: 'alibaba/kimi-k2.5',    name: 'Kimi K2.5 (Alibaba Plan)',     provider: 'Alibaba', speed: 'Agentic · Coding Tier' },
+  { id: 'alibaba/glm-5',       name: 'GLM-5 (Alibaba Plan)',         provider: 'Alibaba', speed: 'Reasoning · Coding Tier' },
+  { id: 'alibaba/MiniMax-M2.5', name: 'MiniMax M2.5 (Alibaba Plan)',  provider: 'Alibaba', speed: 'Code · Coding Tier' },
 
-  // ── OpenCode Zen (Free & paid tiers) ───────────────────────────────────
-  { id: 'opencode/big-pickle',             name: 'Big Pickle (free)',       provider: 'OpenCode Zen', speed: 'Powerful · free' },
-  { id: 'opencode/mimo-v2.5-free',         name: 'MiMo V2.5 (free)',        provider: 'OpenCode Zen', speed: 'Fast · free' },
-  { id: 'opencode/nemotron-3-ultra-free',  name: 'Nemotron 3 Ultra (free)', provider: 'OpenCode Zen', speed: 'Powerful · free' },
-  { id: 'opencode/hy3-free',               name: 'HY3 (free)',              provider: 'OpenCode Zen', speed: 'Fast · free' },
-  { id: 'opencode/gpt-5.4',                name: 'GPT-5.4',                 provider: 'OpenCode Zen', speed: 'Powerful · paid' },
-  { id: 'opencode/claude-sonnet-5',        name: 'Claude Sonnet 5',         provider: 'OpenCode Zen', speed: 'Powerful · paid' },
+  // ── Qwen Code subscription (chat.qwen.ai Plus/Pro via Qwen Code OAuth) ───
+  { id: 'qwen-oauth/qwen3.8-max',      name: 'Qwen3.8 Max (subscription)',      provider: 'Qwen Code (Subscription)', speed: 'Powerful · 1M' },
+  { id: 'qwen-oauth/qwen3.8-flash',    name: 'Qwen3.8 Flash (subscription)',    provider: 'Qwen Code (Subscription)', speed: 'Fast · 1M' },
+  { id: 'qwen-oauth/qwen4-max',        name: 'Qwen4 Max (subscription)',        provider: 'Qwen Code (Subscription)', speed: 'Powerful · 1M' },
+  { id: 'qwen-oauth/qwen3-coder-plus', name: 'Qwen3 Coder Plus (subscription)', provider: 'Qwen Code (Subscription)', speed: 'Code · 128k' },
+  { id: 'qwen-oauth/qwen3-max',        name: 'Qwen3 Max (subscription)',        provider: 'Qwen Code (Subscription)', speed: 'Reasoning · 128k' },
+
+  // ── OpenCode Zen (Free & paid tiers; live-fetched from /zen/v1/models) ──
+  { id: 'opencode/big-pickle',                     name: 'Big Pickle (free)',                    provider: 'OpenCode Zen', speed: 'Powerful · free' },
+  { id: 'opencode/deepseek-v4.1-flash-free',       name: 'DeepSeek V4.1 Flash 1214 (free)',      provider: 'OpenCode Zen', speed: 'Fast · free' },
+  { id: 'opencode/mimo-v2.6-flash-free',           name: 'MiMo V2.6 Flash (free)',               provider: 'OpenCode Zen', speed: 'Fast · free' },
+  { id: 'opencode/flint-v1.1-free',                name: 'Flint 1.1 (free)',                     provider: 'OpenCode Zen', speed: 'Free' },
+  { id: 'opencode/hy4-flash-free',                 name: 'HY4 Flash (free)',                     provider: 'OpenCode Zen', speed: 'Fast · free' },
+  { id: 'opencode/iceman-free',                    name: 'Iceman (free)',                        provider: 'OpenCode Zen', speed: 'Free' },
+  { id: 'opencode/muse-ember-1.1-free',            name: 'Muse Ember 1.1 (free)',                provider: 'OpenCode Zen', speed: 'Free' },
+  { id: 'opencode/subq-savant-1.4-free',           name: 'SubQ Savant 1.4 (free)',               provider: 'OpenCode Zen', speed: 'Free · long context' },
+  { id: 'opencode/deepseek-v4.1-flash',            name: 'DeepSeek V4.1 Flash 1214',             provider: 'OpenCode Zen', speed: 'Fast · 1M' },
+  { id: 'opencode/deepseek-v4.1-flash-fast',       name: 'DeepSeek V4.1 Flash 1214 Fast',        provider: 'OpenCode Zen', speed: 'Fast · 1M' },
+  { id: 'opencode/deepseek-v4.1-flash-ultra-fast', name: 'DeepSeek V4.1 Flash 1214 Ultra Fast',  provider: 'OpenCode Zen', speed: 'Fastest · 1M' },
+  { id: 'opencode/deepseek-v4-pro',                name: 'DeepSeek V4 Pro',                      provider: 'OpenCode Zen', speed: 'Powerful · 1M' },
+  { id: 'opencode/claude-sonnet-5-5',              name: 'Claude Sonnet 5.5',                    provider: 'OpenCode Zen', speed: 'Powerful · 1M' },
+  { id: 'opencode/claude-haiku-5-5',               name: 'Claude Haiku 5.5',                     provider: 'OpenCode Zen', speed: 'Fast · 1M' },
+  { id: 'opencode/gpt-5.6-luna',                   name: 'GPT-5.6 Luna',                         provider: 'OpenCode Zen', speed: 'Powerful' },
+  { id: 'opencode/gpt-6-luna',                     name: 'GPT-6 Luna',                           provider: 'OpenCode Zen', speed: 'Powerful' },
+  { id: 'opencode/kimi-k3.1-pro',                  name: 'Kimi K3.1 Pro',                        provider: 'OpenCode Zen', speed: 'Powerful · long context' },
+  { id: 'opencode/glm-5.3',                        name: 'GLM-5.3',                               provider: 'OpenCode Zen', speed: 'Powerful · 1M' },
+  { id: 'opencode/qwen3.8-max',                    name: 'Qwen3.8 Max',                          provider: 'OpenCode Zen', speed: 'Powerful' },
+  { id: 'opencode/minimax-m3',                     name: 'MiniMax M3',                           provider: 'OpenCode Zen', speed: 'Agentic' },
+  { id: 'opencode/muse-ember-1.1',                 name: 'Muse Ember 1.1',                       provider: 'OpenCode Zen', speed: 'Balanced' },
 
   // ── OpenCode Go (live-fetched from /zen/go/v1/models; curated fallback) ──
-  { id: 'go-anthropic/iceman-contributor-free', name: 'Iceman Contributor (free)', provider: 'OpenCode Go', speed: 'Free · contributor' },
-  { id: 'go-anthropic/deepseek-v4.1-flash',     name: 'DeepSeek V4.1 Flash (Go)',  provider: 'OpenCode Go', speed: 'Fast · agentic' },
-  { id: 'go-anthropic/deepseek-v4-pro',         name: 'DeepSeek V4 Pro (Go)',      provider: 'OpenCode Go', speed: 'Powerful · reasoning' },
-  { id: 'go-anthropic/glm-5.4',                 name: 'GLM-5.4 (Go)',              provider: 'OpenCode Go', speed: 'Powerful · coding' },
-  { id: 'go-anthropic/glm-5.3',                 name: 'GLM-5.3 (Go)',              provider: 'OpenCode Go', speed: 'Balanced · coding' },
-  { id: 'go-anthropic/glm-5.3-flash',           name: 'GLM-5.3 Flash (Go)',        provider: 'OpenCode Go', speed: 'Fast' },
-  { id: 'go-anthropic/minimax-m4',              name: 'MiniMax M4 (Go)',           provider: 'OpenCode Go', speed: 'Powerful · agentic' },
-  { id: 'go-anthropic/minimax-m3',              name: 'MiniMax M3 (Go)',           provider: 'OpenCode Go', speed: 'Agentic' },
-  { id: 'go-anthropic/minimax-m3.1-flash',      name: 'MiniMax M3.1 Flash (Go)',   provider: 'OpenCode Go', speed: 'Fast' },
-  { id: 'go-anthropic/qwen4-max',               name: 'Qwen4 Max (Go)',            provider: 'OpenCode Go', speed: 'Flagship' },
-  { id: 'go-anthropic/qwen3.8-max',             name: 'Qwen3.8 Max (Go)',          provider: 'OpenCode Go', speed: 'Powerful' },
-  { id: 'go-anthropic/qwen3.8-flash',           name: 'Qwen3.8 Flash (Go)',        provider: 'OpenCode Go', speed: 'Fast' },
-  { id: 'go-anthropic/qwen3.7-plus',            name: 'Qwen3.7 Plus (Go)',         provider: 'OpenCode Go', speed: 'Balanced' },
-  { id: 'go-anthropic/kimi-k3.1-pro',           name: 'Kimi K3.1 Pro (Go)',        provider: 'OpenCode Go', speed: 'Powerful · long context' },
-  { id: 'go-anthropic/kimi-k3',                 name: 'Kimi K3 (Go)',              provider: 'OpenCode Go', speed: 'Balanced' },
-  { id: 'go-anthropic/grok-4.7',                name: 'Grok 4.7 (Go)',             provider: 'OpenCode Go', speed: 'Powerful' },
-  { id: 'go-anthropic/gpt-6-luna',              name: 'GPT-6 Luna (Go)',           provider: 'OpenCode Go', speed: 'Powerful' },
-  { id: 'go-anthropic/gemini-4-argon',          name: 'Gemini 4 Argon (Go)',       provider: 'OpenCode Go', speed: 'Powerful' },
-  { id: 'go-anthropic/claude-haiku-5-5',        name: 'Claude Haiku 5.5 (Go)',     provider: 'OpenCode Go', speed: 'Fast' },
-  { id: 'go-anthropic/mimo-v2.6-pro',           name: 'MiMo V2.6 Pro (Go)',        provider: 'OpenCode Go', speed: 'Powerful' },
-  { id: 'go-anthropic/mimo-v2.6-flash',         name: 'MiMo V2.6 Flash (Go)',      provider: 'OpenCode Go', speed: 'Fast' },
-  { id: 'go-anthropic/hy4',                     name: 'HY4 (Go)',                  provider: 'OpenCode Go', speed: 'Balanced' },
-  { id: 'go-anthropic/hy4-flash',               name: 'HY4 Flash (Go)',            provider: 'OpenCode Go', speed: 'Fast' },
-  { id: 'go-anthropic/step-5',                  name: 'Step 5 (Go)',               provider: 'OpenCode Go', speed: 'Balanced' },
-  { id: 'go-anthropic/longcat-2.5',             name: 'LongCat 2.5 (Go)',          provider: 'OpenCode Go', speed: 'Balanced' },
+  { id: 'go-anthropic/deepseek-v4.1-flash',      name: 'DeepSeek V4.1 Flash 1214 (Go)',      provider: 'OpenCode Go', speed: 'Fast · 1M · agentic' },
+  { id: 'go-anthropic/deepseek-v4.1-flash-fast', name: 'DeepSeek V4.1 Flash 1214 Fast (Go)', provider: 'OpenCode Go', speed: 'Faster · 1M' },
+  { id: 'go-anthropic/deepseek-v4-pro',          name: 'DeepSeek V4 Pro (Go)',               provider: 'OpenCode Go', speed: 'Powerful · 1M' },
+  { id: 'go-anthropic/claude-haiku-5-5',         name: 'Claude Haiku 5.5 (Go)',              provider: 'OpenCode Go', speed: 'Fast · 1M' },
+  { id: 'go-anthropic/glm-5.4',                  name: 'GLM-5.4 (Go)',                       provider: 'OpenCode Go', speed: 'Powerful · coding' },
+  { id: 'go-anthropic/glm-5.3',                  name: 'GLM-5.3 (Go)',                       provider: 'OpenCode Go', speed: 'Balanced · coding' },
+  { id: 'go-anthropic/glm-5.3-fast',             name: 'GLM-5.3 Fast (Go)',                  provider: 'OpenCode Go', speed: 'Fast · coding' },
+  { id: 'go-anthropic/glm-5.3-flash',            name: 'GLM-5.3 Flash (Go)',                 provider: 'OpenCode Go', speed: 'Fast' },
+  { id: 'go-anthropic/grok-4.7',                 name: 'Grok 4.7 (Go)',                      provider: 'OpenCode Go', speed: 'Powerful' },
+  { id: 'go-anthropic/gpt-5.6-luna',             name: 'GPT-5.6 Luna (Go)',                  provider: 'OpenCode Go', speed: 'Balanced' },
+  { id: 'go-anthropic/gpt-6-luna',               name: 'GPT-6 Luna (Go)',                    provider: 'OpenCode Go', speed: 'Powerful' },
+  { id: 'go-anthropic/kimi-k3.1-pro',            name: 'Kimi K3.1 Pro (Go)',                 provider: 'OpenCode Go', speed: 'Powerful · long context' },
+  { id: 'go-anthropic/kimi-k3.1-pro-fast',       name: 'Kimi K3.1 Pro Fast (Go)',            provider: 'OpenCode Go', speed: 'Fast · long context' },
+  { id: 'go-anthropic/kimi-k3',                  name: 'Kimi K3 (Go)',                       provider: 'OpenCode Go', speed: 'Balanced' },
+  { id: 'go-anthropic/mimo-v2.6-pro',            name: 'MiMo V2.6 Pro (Go)',                 provider: 'OpenCode Go', speed: 'Powerful' },
+  { id: 'go-anthropic/mimo-v2.6-flash',          name: 'MiMo V2.6 Flash (Go)',               provider: 'OpenCode Go', speed: 'Fast' },
+  { id: 'go-anthropic/minimax-m4',               name: 'MiniMax M4 (Go)',                    provider: 'OpenCode Go', speed: 'Powerful · agentic' },
+  { id: 'go-anthropic/minimax-m3',               name: 'MiniMax M3 (Go)',                    provider: 'OpenCode Go', speed: 'Agentic' },
+  { id: 'go-anthropic/minimax-m3.1-flash',       name: 'MiniMax M3.1 Flash (Go)',            provider: 'OpenCode Go', speed: 'Fast' },
+  { id: 'go-anthropic/qwen4-max',                name: 'Qwen4 Max (Go)',                     provider: 'OpenCode Go', speed: 'Flagship' },
+  { id: 'go-anthropic/qwen3.8-max',              name: 'Qwen3.8 Max (Go)',                   provider: 'OpenCode Go', speed: 'Powerful' },
+  { id: 'go-anthropic/qwen3.8-flash',            name: 'Qwen3.8 Flash (Go)',                 provider: 'OpenCode Go', speed: 'Fast' },
+  { id: 'go-anthropic/qwen3.7-plus',             name: 'Qwen3.7 Plus (Go)',                  provider: 'OpenCode Go', speed: 'Balanced' },
+  { id: 'go-anthropic/gemini-4-argon',           name: 'Gemini 4 Argon (Go)',                provider: 'OpenCode Go', speed: 'Powerful' },
+  { id: 'go-anthropic/hy4',                      name: 'HY4 (Go)',                           provider: 'OpenCode Go', speed: 'Balanced' },
+  { id: 'go-anthropic/hy4-flash',                name: 'HY4 Flash (Go)',                     provider: 'OpenCode Go', speed: 'Fast' },
+  { id: 'go-anthropic/longcat-2.5',              name: 'LongCat 2.5 (Go)',                   provider: 'OpenCode Go', speed: 'Balanced' },
+  { id: 'go-anthropic/step-5',                   name: 'Step 5 (Go)',                        provider: 'OpenCode Go', speed: 'Balanced' },
+  { id: 'go-anthropic/muse-ember-1.1',           name: 'Muse Ember 1.1 (Go)',                provider: 'OpenCode Go', speed: 'Balanced' },
+  { id: 'go-anthropic/jev-1.14',                 name: 'Jev 1.14 (Go)',                      provider: 'OpenCode Go', speed: 'Balanced' },
+  { id: 'go-anthropic/jev-1.16',                 name: 'Jev 1.16 (Go)',                      provider: 'OpenCode Go', speed: 'Balanced' },
+  { id: 'go-anthropic/beam-contributor',         name: 'Beam Contributor (Go free)',         provider: 'OpenCode Go', speed: 'Free · contributor' },
+  { id: 'go-anthropic/iceman-contributor-free',  name: 'Iceman Contributor (free)',          provider: 'OpenCode Go', speed: 'Free · contributor' },
+  { id: 'go-anthropic/subq-savant-1.4-free',     name: 'SubQ Savant 1.4 (Go free)',          provider: 'OpenCode Go', speed: 'Free · long context' },
 
   // ── OpenRouter (offline fallback — prefer live fetch, see note above) ────
   // Every id below is one openrouter.ai/api/v1/models returned on 2026-11-28;
@@ -711,6 +762,8 @@ export const KNOWN_MODELS: { id: string; name: string; provider: string; speed: 
   { id: 'openrouter/google/gemini-4-neon',        name: 'Gemini 4 Neon (OR)',     provider: 'OpenRouter', speed: 'Powerful · flagship' },
   { id: 'openrouter/google/gemini-4-argon',        name: 'Gemini 4 Argon (OR)',    provider: 'OpenRouter', speed: 'Balanced · reasoning' },
   { id: 'openrouter/google/gemma-4-31b-it',       name: 'Gemma 4 31B (OR)',       provider: 'OpenRouter', speed: 'Open · fast' },
+  { id: 'openrouter/deepseek/deepseek-v4.1-flash-1214', name: 'DeepSeek V4.1 Flash 1214 (OR)', provider: 'OpenRouter', speed: 'Fast · open · 1M' },
+  { id: 'openrouter/deepseek/deepseek-v4.1-flash',      name: 'DeepSeek V4.1 Flash (OR)',      provider: 'OpenRouter', speed: 'Fast · open · 1M' },
   { id: 'openrouter/deepseek/deepseek-v4-pro',    name: 'DeepSeek V4 Pro (OR)',   provider: 'OpenRouter', speed: 'Powerful · open' },
   { id: 'openrouter/deepseek/deepseek-v4-flash',  name: 'DeepSeek V4 Flash (OR)', provider: 'OpenRouter', speed: 'Fast · open · 1M' },
   // -- NexRouter (OpenAI-compatible aggregator) --
@@ -725,11 +778,10 @@ export const KNOWN_MODELS: { id: string; name: string; provider: string; speed: 
   { id: 'openrouter/qwen/qwen3-coder-flash',      name: 'Qwen3 Coder Flash (OR)', provider: 'OpenRouter', speed: 'Open · fast code' },
   { id: 'openrouter/mistralai/mistral-large-4-0', name: 'Mistral Large 4.0 (OR)', provider: 'OpenRouter', speed: 'Open · powerful' },
 
-  // ── Cerebras (Free Wafer-Scale) ──────────────────────────────────────────
-  { id: 'cerebras/llama-3.3-70b',                     name: 'Llama 3.3 70B (Cerebras free)', provider: 'Cerebras', speed: 'Ultra-fast · free' },
-  { id: 'cerebras/llama3.1-8b',                       name: 'Llama 3.1 8B (Cerebras free)',  provider: 'Cerebras', speed: 'Instant · free' },
-  { id: 'cerebras/deepseek-r1-distill-llama-70b',     name: 'DeepSeek R1 70B (Cerebras free)', provider: 'Cerebras', speed: 'Reasoning · free' },
-  { id: 'cerebras/gpt-oss-120b',                      name: 'GPT OSS 120B (Cerebras free)',  provider: 'Cerebras', speed: 'Powerful · free' },
+  // ── Cerebras (Free Wafer-Scale; live /models checked 2026-12-22) ────────
+  { id: 'cerebras/gpt-oss-120b',      name: 'GPT OSS 120B (Cerebras)',      provider: 'Cerebras', speed: 'Powerful · free' },
+  { id: 'cerebras/inkling-2-small',    name: 'Inkling 2 Small (Cerebras)',   provider: 'Cerebras', speed: 'Fast · free' },
+  { id: 'cerebras/qwen-3.8-27b',       name: 'Qwen3.8 27B (Cerebras)',       provider: 'Cerebras', speed: 'Fast · free' },
 
   // ── SambaNova Cloud (Free Tier) ──────────────────────────────────────────
   { id: 'sambanova/Meta-Llama-3.3-70B-Instruct',      name: 'Llama 3.3 70B (SambaNova free)', provider: 'SambaNova', speed: 'Ultra-fast · free' },
@@ -793,6 +845,7 @@ const LIVE_PREFERRED_PROVIDERS = new Set([
   'Kimi', 'Groq', 'NVIDIA', 'StepFun', 'Fireworks AI', 'FPT Cloud AI', 'BytePlus ModelArk', 'Upstage',
   'Arcee AI', 'Tencent TokenHub', 'Inception', 'GMI Cloud', 'Kilo Code', 'Alibaba', 'Hugging Face',
   'Xiaomi MiMo', 'Zhipu', 'Cerebras', 'SambaNova', 'Mistral AI', 'Together AI', 'Cohere',
+  'OpenCode Zen', 'OpenCode Go',
 ]);
 
 /**

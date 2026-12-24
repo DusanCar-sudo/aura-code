@@ -3,6 +3,9 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
+import { paigeSpeech } from '../src/tools/cartesia.js';
+vi.mock('../src/tools/cartesia.js', () => ({ paigeSpeech: vi.fn() }));
+vi.mock('../src/util/env.js', () => ({ getApiKey: (key: string) => process.env[key] }));
 
 // Mock child_process's callback-style exec. Node's real exec has a special
 // util.promisify.custom implementation that resolves promisify(exec)(...)
@@ -144,7 +147,13 @@ describe('stripWavPrefix', () => {
 });
 
 describe('textToSpeech', () => {
-  it('requests ogg/playai-tts and returns the written audio bytes', async () => {
+  it('uses Paige without starting the fallback provider', async () => {
+    const wav = Buffer.from('RIFF');
+    vi.mocked(paigeSpeech).mockResolvedValueOnce(wav);
+    expect(await textToSpeech('hello', '')).toEqual(wav);
+    expect(execMock).not.toHaveBeenCalled();
+  });
+  it('falls back to ElevenLabs when Paige is unavailable', async () => {
     const fakeAudio = Buffer.from([9, 9, 9]);
     execMock.mockImplementationOnce((cmd: string, _opts: any, cb: any) => {
       const match = cmd.match(/-o "([^"]+)"/);
@@ -156,8 +165,8 @@ describe('textToSpeech', () => {
     expect(result).toEqual(fakeAudio);
 
     const sentCmd = execMock.mock.calls[0][0] as string;
-    expect(sentCmd).toContain('canopylabs/orpheus-v1-english');
-    expect(sentCmd).toContain('"response_format":"wav"');
+    expect(sentCmd).toContain('api.elevenlabs.io/v1/text-to-speech/');
+    expect(sentCmd).toContain('"text":"hello there"');
   });
 
   it('truncates text longer than the cap before sending', async () => {

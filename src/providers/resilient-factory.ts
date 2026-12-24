@@ -2,6 +2,13 @@ import type { LLMProvider, ProviderConfig } from './types.js';
 import { createProvider, detectProviderKind } from './factory.js';
 import { ResilientProvider, type ResilientOptions } from './resilient.js';
 import { FallbackChainProvider } from './fallback.js';
+import { descriptorFor } from './provider-descriptors.js';
+import {
+  describeSwitch, listLoginAccounts, pinnedLoginAccount,
+  reportLoginFailure, reportPoolFailure,
+} from './accounts.js';
+import { getLastClaudeLoginLabel, getLastQwenLoginLabel, resetLoginCache } from './login-auth.js';
+import { getApiKey } from '../util/env.js';
 import type { Display } from '../cli/display.js';
 
 export interface ResilienceConfig {
@@ -33,6 +40,64 @@ const DEFAULTS_BY_KIND: Record<string, Partial<ResilienceConfig>> = {
  * The returned object is what the agent loop uses — it doesn't know
  * whether it's wrapped.
  */
+/**
+ * Multi-account failover for one provider construction: on a quota/auth
+ * failure, bench the failing subscription and rebuild on the next healthy
+ * one. Covers API-key pools (~/.aura/key_pools.json — DeepSeek, Anthropic,
+ * DashScope/Alibaba, …) and login subscriptions (Qwen chat.qwen.ai OAuth,
+ * Claude subscription OAuth) with two Gmail accounts each.
+ */
+function accountRotation(config: ProviderConfig, display?: Display) {
+  const model = config.model.toLowerCase();
+  const descriptor = descriptorFor(model);
+  const envName = descriptor?.apiKeyEnv?.[0];
+  const isQwenLogin = model.startsWith('qwen-oauth/') || model.startsWith('qwen-sub/') || model.startsWith('qwen-code/');
+  const isClaudeLogin = model.startsWith('claude-oauth/');
+
+  return {
+    rebuildInner: () => createProvider(config),
+    onQuotaFailure: async (error: { status: number; message: string; provider: string }): Promise<boolean> => {
+      if (isQwenLogin) {
+        const candidates = listLoginAccounts('qwen');
+        if (candidates.length >= 2) {
+          const current = getLastQwenLoginLabel() ?? pinnedLoginAccount('qwen') ?? candidates[0]!;
+          const sw = reportLoginFailure('qwen', current, candidates, error.status, error.message);
+          if (sw) {
+            resetLoginCache();
+            display?.retry?.({ provider: error.provider, attempt: 0, delayMs: 0, reason: describeSwitch(sw) });
+            return true;
+          }
+          return false;
+        }
+      }
+      if (isClaudeLogin) {
+        const candidates = listLoginAccounts('claude');
+        if (candidates.length >= 2) {
+          const current = getLastClaudeLoginLabel() ?? pinnedLoginAccount('claude') ?? candidates[0]!;
+          const sw = reportLoginFailure('claude', current, candidates, error.status, error.message);
+          if (sw) {
+            resetLoginCache();
+            display?.retry?.({ provider: error.provider, attempt: 0, delayMs: 0, reason: describeSwitch(sw) });
+            return true;
+          }
+          return false;
+        }
+      }
+      if (envName && !isClaudeLogin) {
+        const current = config.apiKey ?? getApiKey(envName, ...((descriptor?.apiKeyEnv ?? []).slice(1)));
+        if (current) {
+          const sw = reportPoolFailure(envName, current, error.status, error.message);
+          if (sw) {
+            display?.retry?.({ provider: error.provider, attempt: 0, delayMs: 0, reason: describeSwitch(sw) });
+            return true;
+          }
+        }
+      }
+      return false;
+    },
+  };
+}
+
 export function createResilientProvider(
   config: ProviderConfig,
   resilience: ResilienceConfig,
@@ -45,7 +110,7 @@ export function createResilientProvider(
     rpm: merged.rpm,
     tpm: merged.tpm,
     burst: merged.burst,
-    maxRetries: merged.maxRetries,
+    maxRetries: config.model.startsWith('codex/') ? resilience.maxRetries ?? 2 : merged.maxRetries,
     circuitFailureThreshold: merged.circuitFailureThreshold,
     circuitCooldownMs: merged.circuitCooldownMs,
     onRetry: ({ provider, attempt, delayMs, error }) => {
@@ -64,6 +129,7 @@ export function createResilientProvider(
       if (waitMs > 100) display?.retry?.({ provider, attempt: 0, delayMs: waitMs, reason: 'pacing' });
     },
     onCircuitChange: (provider, state) => display?.circuit?.({ provider, state }),
+    ...accountRotation(config, display),
   };
 
   const primary = new ResilientProvider(createProvider(config), resilientOpts);
@@ -71,7 +137,7 @@ export function createResilientProvider(
 
   const fallbackProviders: LLMProvider[] = merged.fallbacks.map(model => {
     const fc: ProviderConfig = { ...config, model };
-    return new ResilientProvider(createProvider(fc), resilientOpts);
+    return new ResilientProvider(createProvider(fc), { ...resilientOpts, ...accountRotation(fc, display) });
   });
 
   return new FallbackChainProvider([primary, ...fallbackProviders], {

@@ -8,7 +8,7 @@ import minimist from 'minimist';
 // dic — standalone dictation command
 // Usage:
 //   dic                 Record mic → transcribe (Ctrl+C to stop)
-//   dic speak <text>    Speak text aloud via MiMo TTS
+//   dic speak <text>    Speak text aloud via Aura TTS
 //   dic devices         List available audio input devices
 //   dic voices          List available MiMo TTS voices
 //   dic --device <name> Use a specific audio input device
@@ -61,7 +61,7 @@ if (sub === 'toggle') {
     ${CHROME_DIM('dic loop --silence 2000')}           Continuous with custom silence threshold (ms)
     ${CHROME_DIM('dic --device <name>')}               Record with a specific audio device
     ${CHROME_DIM('dic devices')}                       List available audio input devices
-    ${CHROME_DIM('dic speak <text>')}                  Speak text aloud via MiMo TTS
+    ${CHROME_DIM('dic speak <text>')}                  Speak text aloud via Aura TTS
     ${CHROME_DIM('dic speak <text> --voice Chloe')}    Speak with a specific voice
     ${CHROME_DIM('dic voices')}                        List available TTS voices
 

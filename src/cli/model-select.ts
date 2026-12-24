@@ -9,8 +9,8 @@ import { saveKey, validateKeyValue } from '../setup/key-store.js';
 import type { ProviderEntry } from '../providers/live-models.js';
 import { FG_BRIGHT, WARN, CHROME, OK, TEXT_DIM } from './diamond.js';
 import {
-  hasGoogleLogin, hasCodexLogin, hasClaudeOAuthLogin, hasMetaLogin,
-  loginWithGoogle, loginWithCodex, loginWithClaude, loginWithMeta,
+  hasGoogleLogin, hasCodexLogin, hasClaudeOAuthLogin, hasMetaLogin, hasQwenLogin,
+  loginWithGoogle, loginWithCodex, loginWithClaude, loginWithMeta, loginWithQwen,
 } from '../providers/login-auth.js';
 
 /** How the user will pay for a provider: metered key or subscription login. */
@@ -22,6 +22,7 @@ function isSignedIn(entry: ProviderEntry): boolean {
     case 'codex': return hasCodexLogin();
     case 'anthropic': return hasClaudeOAuthLogin();
     case 'meta': return hasMetaLogin();
+    case 'qwen': return hasQwenLogin();
     default: return false;
   }
 }
@@ -34,6 +35,7 @@ async function runSignIn(entry: ProviderEntry): Promise<boolean> {
       case 'codex': await loginWithCodex(log); break;
       case 'anthropic': await loginWithClaude(log); break;
       case 'meta': await loginWithMeta(log); break;
+      case 'qwen': await loginWithQwen(log); break;
       default: return false;
     }
     console.log(OK(`  ✓ Signed in to ${entry.name}. Subscription models are ready.\n`));
@@ -434,6 +436,13 @@ const LOGIN_STATIC_MODELS: Record<string, { id: string; name: string }[]> = {
     { id: 'meta-oauth/muse-spark-1.2', name: 'Muse Spark 1.2 (Subscription)' },
     { id: 'meta-oauth/muse-spark-1.1', name: 'Muse Spark 1.1 (Subscription)' },
   ],
+  'qwen-oauth': [
+    { id: 'qwen-oauth/qwen3.8-max', name: 'Qwen3.8 Max (Subscription)' },
+    { id: 'qwen-oauth/qwen3.8-flash', name: 'Qwen3.8 Flash (Subscription)' },
+    { id: 'qwen-oauth/qwen4-max', name: 'Qwen4 Max (Subscription)' },
+    { id: 'qwen-oauth/qwen3-coder-plus', name: 'Qwen3 Coder Plus (Subscription)' },
+    { id: 'qwen-oauth/qwen3-max', name: 'Qwen3 Max (Subscription)' },
+  ],
 };
 
 export async function showModelSelectorForProvider(providerId: string, authMode?: AuthMode): Promise<string | 'back' | undefined> {
@@ -536,6 +545,7 @@ const ROUTE_PREFIX: Record<string, string> = {
   nebius: 'nebius/',
   meta: 'meta/',
   cohere: 'cohere/',
+  'qwen-oauth': 'qwen-oauth/',
 };
 
 /** Prefix a bare model id with its provider's routing prefix when missing.
@@ -544,7 +554,7 @@ export function applyRoutePrefix(providerId: string, id: string): string {
   const prefix = ROUTE_PREFIX[providerId];
   if (!prefix || id.startsWith(prefix)) return id;
   // Already carries some other known routing prefix (user typed it fully) — leave alone.
-  if (/^(nexrouter|openrouter|ollama|lmstudio|local|groq|nvidia|gemini|huggingface|deepseek|kimi|qwen|zen|opencode|go-anthropic|zhipu|xiaomi|mimo|xai|minimax|stepfun|fireworks|upstage|arcee|tencent|inception|gmi|kilocode|alibaba|byteplus|fpt|vertex|vertex-google|google-vertex|cerebras|sambanova|mistral|together|nebius|meta|cohere)\//.test(id)) return id;
+  if (/^(nexrouter|openrouter|ollama|lmstudio|local|groq|nvidia|gemini|huggingface|deepseek|kimi|qwen|qwen-oauth|qwen-sub|qwen-code|zen|opencode|go-anthropic|zhipu|xiaomi|mimo|xai|minimax|stepfun|fireworks|upstage|arcee|tencent|inception|gmi|kilocode|alibaba|byteplus|fpt|vertex|vertex-google|google-vertex|cerebras|sambanova|mistral|together|nebius|meta|meta-oauth|cohere)\//.test(id)) return id;
   return prefix + id;
 }
 

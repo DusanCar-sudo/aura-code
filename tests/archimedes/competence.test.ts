@@ -626,3 +626,94 @@ describe('shouldFineTune', () => {
     expect(DEFAULT_MIN_FAILURES).toBe(20);
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Verdict-aware competence — abstain/unreachable are inconclusive, not failures
+// ─────────────────────────────────────────────────────────────────────────────
+describe('verdict-aware competence', () => {
+  const config: ArchimedesConfig = { ...DEFAULT_ARCHIMEDES_CONFIG };
+  // minAttempts = 3, competenceThreshold = 0.7
+
+  it('excludes verifier outages (abstain/unreachable) from the competence rate', () => {
+    const episodes = [
+      makeEpisode({ archimedesSucceeded: true, verifierVerdict: 'accept' }),
+      makeEpisode({ archimedesSucceeded: true, verifierVerdict: 'accept' }),
+      makeEpisode({ archimedesSucceeded: true, verifierVerdict: 'accept' }),
+      makeEpisode({ archimedesSucceeded: false, verifierVerdict: 'unreachable' }),
+      makeEpisode({ archimedesSucceeded: false, verifierVerdict: 'abstain' }),
+    ];
+    const d = assessCompetence(episodes, episodes[0].task, config);
+    assertValidDecision(d);
+    // 3/3 conclusive = 100% — meets threshold. Under the old counting this
+    // pattern would read 60% and be gated.
+    expect(d.useArchimedes).toBe(true);
+    expect(d.reason).toContain('meets threshold');
+    expect(d.competenceLevel?.attemptCount).toBe(3);
+    expect(d.competenceLevel?.inconclusiveCount).toBe(2);
+  });
+
+  it('still counts rejects and verdict-less attempts as real failures', () => {
+    const episodes = [
+      makeEpisode({ archimedesSucceeded: true, verifierVerdict: 'accept' }),
+      makeEpisode({ archimedesSucceeded: false, verifierVerdict: 'reject' }),
+      makeEpisode({ archimedesSucceeded: false }), // no usable output / deadline / error
+    ];
+    const d = assessCompetence(episodes, episodes[0].task, config);
+    // 1/3 = 33% — below the 0.7 threshold, so gated.
+    expect(d.useArchimedes).toBe(false);
+    expect(d.competenceLevel?.attemptCount).toBe(3);
+    expect(d.competenceLevel?.inconclusiveCount).toBeUndefined();
+  });
+
+  it('updateCompetence ignores inconclusive episodes entirely', () => {
+    const base = updateCompetence(
+      [],
+      makeEpisode({ archimedesSucceeded: true, verifierVerdict: 'accept' }),
+    );
+    expect(base).toHaveLength(1);
+    expect(base[0].attemptCount).toBe(1);
+    expect(base[0].successRate).toBe(1);
+
+    const afterUnreachable = updateCompetence(
+      base,
+      makeEpisode({ archimedesSucceeded: false, verifierVerdict: 'unreachable' }),
+    );
+    expect(afterUnreachable[0].attemptCount).toBe(1);
+
+    const afterAbstain = updateCompetence(
+      afterUnreachable,
+      makeEpisode({ archimedesSucceeded: false, verifierVerdict: 'abstain' }),
+    );
+    expect(afterAbstain[0].attemptCount).toBe(1);
+
+    const afterReject = updateCompetence(
+      afterAbstain,
+      makeEpisode({ archimedesSucceeded: false, verifierVerdict: 'reject' }),
+    );
+    expect(afterReject[0].attemptCount).toBe(2);
+    expect(afterReject[0].successRate).toBeCloseTo(0.5);
+  });
+
+  it('verifier outages do not feed the fine-tune trigger', () => {
+    const outages = Array.from({ length: DEFAULT_MIN_FAILURES }, () =>
+      makeEpisode({ archimedesSucceeded: false, verifierVerdict: 'unreachable' }),
+    );
+    expect(shouldFineTune(outages)).toBe(false);
+
+    const rejects = Array.from({ length: DEFAULT_MIN_FAILURES }, () =>
+      makeEpisode({ archimedesSucceeded: false, verifierVerdict: 'reject' }),
+    );
+    expect(shouldFineTune(rejects)).toBe(true);
+  });
+
+  it('getCompetenceReport excludes inconclusive episodes', () => {
+    const episodes = [
+      makeEpisode({ taskCategory: 'research', archimedesSucceeded: true, verifierVerdict: 'accept' }),
+      makeEpisode({ taskCategory: 'research', archimedesSucceeded: false, verifierVerdict: 'unreachable' }),
+    ];
+    const report = getCompetenceReport(episodes);
+    const research = report.find(r => r.category === 'research');
+    expect(research?.count).toBe(1);
+    expect(research?.successRate).toBe(1);
+  });
+});

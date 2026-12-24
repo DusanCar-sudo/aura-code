@@ -44,7 +44,7 @@ import { routeTask, createPlan, executePlan } from '../orchestration/index.js';
 import type { Display } from '../cli/display.js';
 import { openExternal } from '../util/open.js';
 import { loadAllPlugins } from '../plugins/loader.js';
-import { loadProjectSkills } from '../plugins/project-skills.js';
+import { loadAvailableSkills } from '../plugins/project-skills.js';
 import { auraHome, auraPath } from '../util/aura-home.js';
 import { installPlugin, removePlugin } from '../plugins/market.js';
 import { PALETTE_COMMANDS, buildHelpCommands } from '../cli/command-palette.js';
@@ -684,11 +684,11 @@ export async function startServer(opts: ServeOptions): Promise<void> {
       // The real catalog: project skills the agent actually routes against,
       // plus the skills that ship inside installed plugins. The browser used
       // to show a hardcoded list of five skills that existed nowhere.
-      const project = loadProjectSkills(opts.cwd).map((skill) => ({
+      const catalog = loadAvailableSkills(opts.cwd).map((skill) => ({
         id: `skill:${skill.name}`,
         name: skill.name,
         description: skill.description,
-        source: 'this project',
+        source: skill.origin ?? 'this project',
         type: 'skill' as const,
       }));
       const plugins = loadAllPlugins().flatMap((plugin) =>
@@ -699,7 +699,7 @@ export async function startServer(opts: ServeOptions): Promise<void> {
           source: plugin.name,
           type: 'plugin' as const,
         })));
-      res.json({ skills: [...project, ...plugins] });
+      res.json({ skills: [...catalog, ...plugins] });
     } catch {
       res.json({ skills: [] });
     }
@@ -1498,6 +1498,31 @@ export async function startServer(opts: ServeOptions): Promise<void> {
       res.json({ plugins: [] });
     }
   });
+  // Keep the provider key and voice selection in Aura Voice Business.
+  app.post('/api/tts', async (req, res) => {
+    const text = req.body?.text;
+    if (typeof text !== 'string' || !text.trim() || text.length > 2000) {
+      res.status(400).end();
+      return;
+    }
+    try {
+      const audio = await fetch('http://127.0.0.1:7440/api/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+        signal: AbortSignal.timeout(20000),
+        redirect: 'error',
+      });
+      if (!audio.ok || !audio.headers.get('content-type')?.startsWith('audio/mpeg')) {
+        res.status(502).end();
+        return;
+      }
+      res.set('Cache-Control', 'no-store').type('audio/mpeg').send(Buffer.from(await audio.arrayBuffer()));
+    } catch {
+      res.status(503).end();
+    }
+  });
+
   app.get('/api/history', (req, res) => res.json(stateFor(clientOf(req)).session.getDisplay()));
   app.get('/api/project', (req, res) => res.json({
     name: ctx.name, language: ctx.language, model: opts.model, models: KNOWN_MODELS,

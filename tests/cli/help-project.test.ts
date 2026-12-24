@@ -77,7 +77,7 @@ describe('buildHelpCommands', () => {
     const builtins = buildHelpCommands('', { plugins: [], projectSkills: [], workflows: [] });
     expect(new Set(builtins.map(c => c.id)).size).toBe(builtins.length);
     expect(builtins.every(c => PALETTE_COMMANDS.some(p => p.id === c.id))).toBe(true);
-    expect(buildHelpCommands('/nonexistent/aura/root/xyz', { plugins: [], workflows: [] })).toEqual(builtins);
+    expect(buildHelpCommands('/nonexistent/aura/root/xyz', { plugins: [], projectSkills: [], workflows: [] })).toEqual(builtins);
   });
 
   it('reads real project skills from .agents/skills under the root', () => {
@@ -96,5 +96,8 @@ describe('buildHelpCommands', () => {
     expect(filterCommands('my-skill', cmds).map(c => c.id)).toContain('/my-skill');
     expect(slashSuggestions('/my', cmds).map(c => c.id)).toContain('/my-skill');
     expect(slashSuggestions('/my', PALETTE_COMMANDS).map(c => c.id)).not.toContain('/my-skill');
+    expect(slashSuggestions('/skills ', cmds).map(c => c.id)).toEqual(['/my-skill']);
+    expect(slashSuggestions('/skills my skill', cmds)[0]?.skillPath).toBe('/x/SKILL.md');
+    expect(slashSuggestions('/skills absent', cmds)).toEqual([]);
   });
 });

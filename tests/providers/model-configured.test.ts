@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterAll, vi } from 'vitest';
+import { mkdtempSync } from 'fs';
+import { tmpdir } from 'os';
+import * as path from 'path';
 
 vi.mock('../../src/setup/provider-wizard.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/setup/provider-wizard.js')>();
@@ -13,9 +16,18 @@ import type { ProviderDef } from '../../src/config/project-config.js';
 
 describe('isModelConfigured', () => {
   const orig = { ...process.env };
+  // Key pools (~/.aura/key_pools.json) are consulted by getApiKey, so the
+  // real home's pools must not leak into env-deletion assertions.
+  const emptyAuraHome = mkdtempSync(path.join(tmpdir(), 'aura-test-home-'));
+
+  afterAll(() => {
+    if (orig.AURA_HOME === undefined) delete process.env.AURA_HOME;
+    else process.env.AURA_HOME = orig.AURA_HOME;
+  });
 
   beforeEach(() => {
     process.env = { ...orig };
+    process.env.AURA_HOME = emptyAuraHome;
     registerCustomProviders([]);
   });
 

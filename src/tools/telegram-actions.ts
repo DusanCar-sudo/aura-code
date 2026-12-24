@@ -40,7 +40,24 @@
  * calls poll() at module scope and would start a second live bot instance.
  */
 
-import type { ToolDefinition } from '../providers/types.js';
+import type { ToolDefinition, ToolCall } from '../providers/types.js';
+import { guardSkillInput, listSkills, manageSkill, skillConfirmation, viewSkill } from './skills.js';
+
+/** Only native structured calls can touch skills; never infer a write from prose. */
+export async function runTelegramSkill(
+  call: Pick<ToolCall, 'name' | 'input'>, cwd: string, approve: (summary: string) => Promise<boolean>,
+): Promise<string> {
+  const input = guardSkillInput(call.name, call.input);
+  switch (call.name) {
+    case 'skills_list': return listSkills(input, cwd);
+    case 'skill_view': return viewSkill(input, cwd);
+    case 'skill_manage':
+      if (input.blocked) return 'Error: remove credentials before saving.';
+      if (!await approve(skillConfirmation(input))) return 'DENIED: skill was not saved.';
+      return manageSkill(input, cwd);
+    default: return 'Error: unknown skill tool.';
+  }
+}
 
 export type ActionVerb = 'RUN' | 'SEND' | 'CAM' | 'SEARCH';
 
@@ -305,16 +322,17 @@ export function claimsDelivery(text: string): boolean {
 const PROVENANCE_MAX_CHARS = 120;
 
 /**
- * Render the list of actions that actually executed, appended to any reply
- * that ran one.
+ * Render the list of actions that actually executed.
  *
  * Why this exists: the first live test of the XML parser executed a single
  * `ps aux --sort=-%cpu | head -40` and the model reported "no cron jobs or
  * system timers" — a machine with 14 cron jobs and 7 timers. Nothing about
  * cron was ever queried. Verifying arbitrary factual claims against command
- * output is not tractable here, but stating what was actually run is, and it
- * turns an invisible fabrication into an obvious mismatch the reader catches
- * in one glance.
+ * output is not tractable here, but stating what was actually ran is.
+ *
+ * No longer appended to Telegram replies (Dušan, 2026-12-08: it made every
+ * answer longer); the bot logs the executed calls instead. Kept exported for
+ * tests and for any surface that still wants the footer.
  */
 export function formatProvenance(calls: readonly string[]): string {
   if (calls.length === 0) return '';

@@ -21,10 +21,12 @@ import {
 import { textToSpeech, sendVoiceMessage } from './telegram-voice.js';
 import {
   parseAgentAction, stripDirectives, hasToolCallResidue, claimsDelivery,
-  formatProvenance, toolCallToAction, formatExecResult, TOOL_DEFINITIONS,
+  toolCallToAction, formatExecResult, runTelegramSkill, TOOL_DEFINITIONS as ACTION_TOOLS,
   isCatastrophic, isReadOnlyCommand,
   type ParsedAction,
 } from './telegram-actions.js';
+import { guardSkillInput, SKILL_DEFINITIONS } from './skills.js';
+import { skillInstructions, skillGuidance, TASK_GUIDANCE_DELIMITER } from '../agent/task-guidance.js';
 import { getApiKey } from '../util/env.js';
 import pkg from '../../package.json';
 import { loadKeysIntoEnv } from '../setup/key-store.js';
@@ -969,6 +971,8 @@ function flattenHistoryForFallback(history: HistoryMessage[]): HistoryMessage[] 
   return out;
 }
 
+const TOOL_DEFINITIONS = [...ACTION_TOOLS, ...SKILL_DEFINITIONS];
+
 async function chatWithLLM(chatId: string, userMessage: string, userName: string): Promise<string> {
   const provider = getChatProvider(String(chatId));
   // The action protocol is no longer described in prose here. The model gets
@@ -979,7 +983,7 @@ async function chatWithLLM(chatId: string, userMessage: string, userName: string
   //
   // What remains is behavioural, not protocol: the model used to insist it was
   // unable to do these things and apologise instead of calling the tool.
-  const systemPrompt = buildSystemPrompt() + [
+  const systemPrompt = buildSystemPrompt() + skillInstructions(true) + [
     '',
     '## You CAN act on this computer',
     'You run on Dušan\'s Linux PC and have real abilities through your tools:',
@@ -989,10 +993,19 @@ async function chatWithLLM(chatId: string, userMessage: string, userName: string
     'the machine or the web; for normal conversation just reply directly.',
     'Never state that a command ran, a file was sent, or a photo was taken unless',
     'you actually called the tool and saw its result.',
+    '',
+    '## Be brief — this is Telegram',
+    'Answer in 1–3 short sentences. No preamble, no recap of what you did, no',
+    'bullet lists unless he asks for one, no closing offers of help. Give the',
+    'result, not the narration. One emoji at most, and only when it adds',
+    'something. If a tool ran, report just what came back — never list or',
+    'annotate the commands you executed.',
   ].join('\n');
 
   const recent = getChatHistory(chatId).slice(-(CHAT_HISTORY_MAX - 1));
-  const history: HistoryMessage[] = [...recent, { role: 'user', content: userMessage }];
+  const guidance = skillGuidance(userMessage, DEFAULT_CWD);
+  const content = guidance ? userMessage + TASK_GUIDANCE_DELIMITER + guidance : userMessage;
+  const history: HistoryMessage[] = [...recent, { role: 'user', content }];
   await pushToHistory(String(chatId), { role: 'user', content: userMessage });
 
   const ts0 = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
@@ -1029,12 +1042,14 @@ async function chatWithLLM(chatId: string, userMessage: string, userName: string
       // ── Which action does the model want? ──────────────────────────────────
       // Primary: native tool calls. Fallback: the XML/bare dialects, for a
       // model that ignores the tools array entirely.
-      let action: ParsedAction | null = null;
+      let action: ParsedAction | { verb: 'SKILL'; arg: string } | null = null;
       let truncatedReason = '';
 
       const nativeCall = response.toolCalls?.[0];
       if (nativeCall) {
-        action = toolCallToAction(nativeCall);
+        for (const call of response.toolCalls) call.input = guardSkillInput(call.name, call.input);
+        action = SKILL_DEFINITIONS.some(t => t.name === nativeCall.name)
+          ? { verb: 'SKILL', arg: nativeCall.name } : toolCallToAction(nativeCall);
         if (!action) {
           console.error(
             `[${ts0()}] ⚠️ Unknown native tool "${nativeCall.name}" — not executed.`,
@@ -1092,13 +1107,16 @@ async function chatWithLLM(chatId: string, userMessage: string, userName: string
         } else if (!finalReply) {
           finalReply = '(no response from model)';
         } else if (executedVerbs.length > 0) {
-          // Provenance footer. The model will happily assert findings about
-          // checks it never ran — the first real test of this fix produced
-          // "no cron jobs or timers" off a single `ps aux`, when 14 cron jobs
-          // exist. Semantic verification of arbitrary claims isn't tractable,
-          // but showing exactly what was executed is, and it lets Dušan see
-          // the gap himself instead of trusting the summary.
-          finalReply += '\n\n' + formatProvenance(executedCalls);
+          // Provenance goes to the LOG, never to the reply. The model will
+          // happily assert findings about checks it never ran — the first real
+          // test produced "no cron jobs or timers" off a single `ps aux`, when
+          // 14 cron jobs exist. The footer that used to be appended here made
+          // every reply longer for a gap Dušan can read in the log; he asked
+          // for it gone (2026-12-08).
+          console.error(
+            `[${ts0()}] 🔍 executed (${executedCalls.length}): ` +
+            executedCalls.join(' | ').slice(0, 400),
+          );
         } else if (claimsDelivery(finalReply)) {
           // The model is claiming a delivery on a turn where no SEND/CAM ran.
           // Flag rather than rewrite: the claim may be about a past turn, but
@@ -1123,7 +1141,10 @@ async function chatWithLLM(chatId: string, userMessage: string, userName: string
 
       let toolOut: string;
       try {
-        if (verb === 'RUN') {
+        if (verb === 'SKILL') {
+          toolOut = await runTelegramSkill(nativeCall, DEFAULT_CWD, async summary =>
+            await requestApproval(chatId, 'this skill change', summary) && !signal.aborted);
+        } else if (verb === 'RUN') {
           console.error(`[${ts0()}] agent RUN: ${arg}`);
           if (isCatastrophic(arg)) {
             toolOut = 'BLOCKED: refused as catastrophic. Do not retry this command.';
@@ -1218,10 +1239,13 @@ async function chatWithLLM(chatId: string, userMessage: string, userName: string
         if (wrap === ABORTED) {
           finalReply = '⏹ Stopped.';
         } else {
-          // Same provenance footer as the normal exit — this path also ends a
-          // turn in which commands ran, so it must not claim more than they show.
-          finalReply = (stripDirectives(wrap.text || '') || '(done)')
-            + '\n\n' + formatProvenance(executedCalls);
+          // Same logging-only provenance as the normal exit — this path also
+          // ends a turn in which commands ran.
+          console.error(
+            `[${ts0()}] 🔍 executed (${executedCalls.length}): ` +
+            executedCalls.join(' | ').slice(0, 400),
+          );
+          finalReply = stripDirectives(wrap.text || '') || '(done)';
         }
       }
     }

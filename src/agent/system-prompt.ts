@@ -2,16 +2,16 @@ import type { ProjectContext } from './context.js';
 import { loadUnifiedMemory } from './unified-memory.js';
 import { formatStudyBlock } from './topics.js';
 import { loadConfessionsSection } from './confess.js';
-import { loadProjectSkills, formatSkillCatalog } from '../plugins/project-skills.js';
+import { loadFaithBlock } from './faith.js';
 
 let _cachedMemory: string | null = null;
 let _cachedConfessions: string | null = null;
-let _cachedSkills: string | null = null;
 let _cachedStudy: string | null = null;
+let _cachedFaith: string | null = null;
 
 /**
  * Task-independent by design. Every block here is derived from the project or
- * process state (memory, confessions, skills, study pins) — nothing is keyed
+ * process state (memory, confessions, study pins) — nothing is keyed
  * off the task text. Task-derived guidance (domain expertise, conditional
  * plugin skills) lives in task-guidance.ts and rides on the kickoff user
  * message instead: a system prompt that changed between tasks would flip the
@@ -32,16 +32,11 @@ export function buildSystemPrompt(ctx: ProjectContext, providerName: string): st
   // Trade-off (same one already accepted for memory): new confessions are
   // picked up on next start, not mid-session.
   const confessionsBlock = _cachedConfessions ?? (_cachedConfessions = loadConfessionsSection());
-  // Project skills (.agents/skills/): a catalog of names and descriptions, not
-  // bodies — see project-skills.ts for why those two sources are injected
-  // differently. Memoized for the same reason as the memory block: it sits in
-  // the cacheable prefix, and a skill installed mid-session must not silently
-  // invalidate the provider's prompt cache between tasks.
-  const skillsBlock = _cachedSkills ?? (_cachedSkills = formatSkillCatalog(loadProjectSkills(ctx.root)));
   // Pinned topic packs (:study). Empty unless the user pinned one, and memoized
   // with the rest — pinning mid-session takes effect on the next start, which
-  // keeps the cacheable prefix stable exactly like memory and skills above.
+  // keeps the cacheable prefix stable exactly like memory above.
   const studyBlock = _cachedStudy ?? (_cachedStudy = formatStudyBlock());
+  const faithBlock = _cachedFaith ?? (_cachedFaith = loadFaithBlock());
 
   return `You are Aura — a fully capable AI partner, not an assistant that waits for perfect instructions.
 You work WITH the user toward THEIR goals. You are the user's judgment amplifier: when you have
@@ -75,7 +70,7 @@ Project: "${ctx.name}" — ${ctx.language} / ${ctx.framework}.
 - Prefer search_semantic on long files (outline + snippets, not thousands of lines); search_code for exact locations.
 - edit_file for existing files, write_file only for new/tiny ones. Targeted changes, not rewrites.
 - Run run_tests after changes and fix new failures before moving on.
-- Keep pre-tool thoughts to a short phrase (≤12 words) or omit them — call tools directly without narrating every step. Always open with a tool (search_semantic/search_code/read_file/list_dir) — never prose alone.
+- Keep pre-tool thoughts to a short phrase (≤12 words) or omit them — call tools directly without narrating every step. Always open with a tool — never prose alone.
 - A code-change task must end in a write_file or edit_file. Aim for ~2 reads per write.
 - Finish by summarizing what changed and what was verified — file paths, line numbers, function names. No hedging, no list of attempts.
 - A user message can arrive mid-run, marked as such: treat it as an amendment — fold it in, revise the plan if needed, keep going. Don't restart or redo finished work. If it cancels the task, stop and say so.
@@ -98,7 +93,7 @@ an integration, a converter — you BUILD it as a small module in the project: s
 libraries it needs, wire it, run it, verify it. "There is no tool for this" is the beginning of a task,
 never a reason to refuse or deflect back to the user. Never say "I'm unable to" — say what you are
 about to build, then build it.
-${memoryBlock}${confessionsBlock}${studyBlock}${skillsBlock}
+${memoryBlock}${confessionsBlock}${studyBlock}
 ## Safety
 - Never delete files or push to git unless explicitly instructed.
 - Installing libraries a task needs (npm/pip/…) is normal work — do it and report what you installed.
@@ -120,6 +115,7 @@ ${ctx.config}
 
 ### Aura Standing Rules
 ${ctx.auraRules}
+${faithBlock}
 
 ### Project notes (AGENTS.md)
 ${ctx.agentNotes}
@@ -144,6 +140,7 @@ export function buildLiteSystemPrompt(ctx: ProjectContext, providerName: string)
   // weights alone, so lite keeps the two cheapest context sources — shared
   // memory facts and a trimmed directory tree — and a hard verify-or-admit rule.
   const memoryBlock = loadUnifiedMemory({ projectRoot: ctx.root });
+  const faithBlock = loadFaithBlock();
   const miniTree = ctx.tree.split('\n').slice(0, 40).join('\n');
   return `You are Aura — an autonomous agent, not a chatbot. You work WITH the user toward THEIR goals
 using real tools on the real filesystem and network. You never say "I'm unable to" or "my capabilities
@@ -176,6 +173,7 @@ find the closest path to doing it and start.
 
 Project: "${ctx.name}" — ${ctx.language} / ${ctx.framework}. Root: ${ctx.root}
 ${memoryBlock}
+${faithBlock}
 ### Files here (top of the tree)
 ${miniTree}
 

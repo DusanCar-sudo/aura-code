@@ -45,3 +45,40 @@ describe('verifyArchimedesAnswer — errors are not rejects', () => {
     expect(v).toEqual({ verdict: 'accept', reason: '', usage: { inputTokens: 7, outputTokens: 1 } });
   });
 });
+
+describe('verifyArchimedesAnswer — verifier timeout', () => {
+  it('returns unreachable with a timeout error when the verifier never replies', async () => {
+    const hanging = verifierReturning(() => new Promise(() => { /* never settles */ }));
+    const started = Date.now();
+    const v = await verifyArchimedesAnswer('find foo', 'foo is in a.ts', [], hanging, { timeoutMs: 30 });
+    expect(v.verdict).toBe('unreachable');
+    expect(v.reason).toBe('');
+    expect(v.error).toContain('timed out');
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('aborts providers exposing abortSignal and restores the prior signal afterwards', async () => {
+    let seenDuringCall: AbortSignal | undefined;
+    // eslint-disable-next-line prefer-const
+    const p: any = verifierReturning(() => new Promise((_res, rej) => {
+      seenDuringCall = p.abortSignal;
+      if (seenDuringCall) {
+        seenDuringCall.addEventListener('abort', () => rej(new Error('aborted')), { once: true });
+      }
+    }));
+    p.abortSignal = undefined;
+    const v = await verifyArchimedesAnswer('find foo', 'foo is in a.ts', [], p, { timeoutMs: 30 });
+    expect(v.verdict).toBe('unreachable');
+    expect(v.error).toContain('timed out');
+    expect(seenDuringCall?.aborted).toBe(true);
+    // The provider's original signal must be restored for future calls.
+    expect(p.abortSignal).toBeUndefined();
+  });
+
+  it('does not abort or touch providers without an abortSignal property', async () => {
+    const v = await verifyArchimedesAnswer('find foo', 'foo is in a.ts', [], verifierReturning(async () => ({
+      text: 'VALID',
+    }) as any), { timeoutMs: 1000 });
+    expect(v.verdict).toBe('accept');
+  });
+});

@@ -28,7 +28,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import type { ProjectSkill } from '../plugins/project-skills.js';
+import { formatSkillCatalog, type ProjectSkill } from '../plugins/project-skills.js';
 
 /** A task-scoped view of the skill catalog. */
 export interface Specialization {
@@ -79,18 +79,29 @@ function tokens(text: string): string[] {
   return text
     .toLowerCase()
     .split(/[^a-z0-9]+/)
-    .filter(w => w.length > 2 && !STOPWORDS.has(w) && !/^\d+$/.test(w));
+    .filter(w => (w.length > 2 || w === '2d' || w === '3d' || w === 'qa') && !STOPWORDS.has(w) && !/^\d+$/.test(w))
+    .map(w => {
+      if (['spreadsheet', 'spreadsheets', 'excel'].includes(w)) return 'xlsx';
+      if (['powerpoint', 'slides', 'presentation'].includes(w)) return 'pptx';
+      return w;
+    });
 }
 
-/**
- * Score one skill against the task. Name matches dominate; description
- * matches add weight but cannot carry a skill on their own past a name-less
- * tie, which is what keeps the ranking honest.
- */
+
+/** A lone description word can suggest a skill but must not load a file. */
+export function strongMatch(task: string, skill: ProjectSkill): boolean {
+  return scoreSkill([...new Set(tokens(task))], skill) >= 2;
+}
+
 function scoreSkill(taskTokens: string[], skill: ProjectSkill): number {
   const nameTokens = new Set(tokens(`${skill.name} ${path.basename(path.dirname(skill.path))}`));
   const descTokens = new Set(tokens(skill.description));
 
+  for (const [requested, opposite] of [['3d', '2d'], ['2d', '3d']]) {
+    if (taskTokens.includes(requested) && !taskTokens.includes(opposite)
+      && (nameTokens.has(opposite) || descTokens.has(opposite))
+      && !nameTokens.has(requested) && !descTokens.has(requested)) return 0;
+  }
   let score = 0;
   for (const t of taskTokens) {
     if (nameTokens.has(t)) score += NAME_WEIGHT;
@@ -147,12 +158,12 @@ export function readExplicitSpecialization(projectRoot: string): string[] {
  * but only those that actually scored — a task matching nothing returns
  * source 'none' rather than an arbitrary alphabetical trio.
  */
-export function resolveSpecialization(task: string, catalog: ProjectSkill[]): Specialization {
+export function resolveSpecialization(task: string, catalog: ProjectSkill[], projectRoot: string): Specialization {
   if (catalog.length === 0) {
     return { skills: [], source: 'none', reason: 'no skills installed' };
   }
 
-  const explicit = readExplicitSpecialization(catalog[0] ? path.dirname(path.dirname(path.dirname(catalog[0].path))) : '.');
+  const explicit = readExplicitSpecialization(projectRoot);
   if (explicit.length > 0) {
     const byName = new Map(catalog.map(s => [s.name, s]));
     const picked = explicit
@@ -168,7 +179,7 @@ export function resolveSpecialization(task: string, catalog: ProjectSkill[]): Sp
     }
   }
 
-  const taskTokens = tokens(task);
+  const taskTokens = [...new Set(tokens(task))];
   if (taskTokens.length === 0) {
     return { skills: [], source: 'none', reason: 'task has no routing signal' };
   }
@@ -200,20 +211,6 @@ export function resolveSpecialization(task: string, catalog: ProjectSkill[]): Sp
 export function formatSpecializedCatalog(spec: Specialization, catalogSize: number): string {
   if (spec.skills.length === 0) return '';
 
-  const rows = spec.skills
-    .map(s => `- ${s.name} — ${s.description}\n  ${s.path}`)
-    .join('\n');
-
   const held = catalogSize - spec.skills.length;
-  const heldLine = held > 0
-    ? `\n${held} other skill${held === 1 ? '' : 's'} are installed but not loaded for this task. ` +
-      `If none of the above fits, the full catalog is one command away: \`:skills\`. ` +
-      `Do not read a skill you were not given unless the task genuinely needs it.`
-    : '';
-
-  return `\n\n## Available skills
-You are specialized for this task (${spec.reason}). These are the skills that
-apply. Read the SKILL.md of a matching one BEFORE starting work, and follow it.
-
-${rows}${heldLine}`;
+  return formatSkillCatalog(spec.skills) + (held > 0 ? `\n${held} more available via skills_list.` : '');
 }

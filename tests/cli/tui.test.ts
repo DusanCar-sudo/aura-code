@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildBannerLines } from '../../src/cli/diamond.js';
+import { PALETTE_COMMANDS } from '../../src/cli/command-palette.js';
 import {
   clearInputHistory,
   createTuiDisplay,
@@ -7,6 +8,7 @@ import {
   initTui,
   setBannerLines,
   setCallbacks,
+  setHelpCommands,
   setStatusLine,
   startInput,
   stopInput,
@@ -332,6 +334,35 @@ describe('TUI cursor preservation', () => {
     process.stdin.emit('data', '\r');
 
     expect(submitted).toBe('first\nsecond');
+  });
+
+  it('opens the skills picker and stages the skill highlighted with the arrow keys', () => {
+    initTui();
+    startInput();
+    setHelpCommands([
+      ...PALETTE_COMMANDS,
+      { id: '/first', label: 'first', description: 'First skill', category: 'Project', skillPath: '/project/first/SKILL.md' },
+      { id: '/second', label: 'second', description: 'Second skill', category: 'Shared skills', skillPath: '/shared/second/SKILL.md' },
+    ]);
+    const onEnter = vi.fn();
+    setCallbacks({ onEnter });
+    try {
+      process.stdin.emit('data', '/skills\r');
+      expect(stripAnsi(chunks.join(''))).toContain('❯ /first');
+      process.stdin.emit('data', '\x1b[A');
+      expect(stripAnsi(chunks.join(''))).toContain('❯ /second');
+      chunks = [];
+      process.stdin.emit('data', '\x1b[B');
+      expect(stripAnsi(chunks.join(''))).toContain('❯ /first');
+      chunks = [];
+      process.stdin.emit('data', '\x1b[B\r');
+      expect(stripAnsi(chunks.join(''))).toContain('/shared/second/SKILL.md');
+      expect(onEnter).not.toHaveBeenCalled();
+      process.stdin.emit('data', 'my task\r');
+      expect(onEnter.mock.calls[0]?.[0]).toContain('/shared/second/SKILL.md" for this task: my task');
+    } finally {
+      setHelpCommands(PALETTE_COMMANDS);
+    }
   });
 
   it('inserts short single-line pastes literally without a placeholder', () => {

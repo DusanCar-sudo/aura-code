@@ -1,3 +1,5 @@
+import { paigeSpeech, hasPaige } from './cartesia.js';
+import { isSerbian } from './serbian-speech.js';
 import { spawn, execSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -742,34 +744,48 @@ const PERSONA_ELEVENLABS_VOICES: Record<string, string> = {
   receptionist: 'Xb7hH8MSUJpSbSDYk0k2' // Alice
 };
 
+// Aura's canonical voice: Ms O (Dusan's Harness choice, Russian accent).
+// Sarah (EXAVITQu4vr4xnSDxMaL) is the failover when Ms O is out of credit.
+const AURA_DEFAULT_VOICE = 'irzJNDCo2SzXrIpo6Yd6';
+const AURA_FAILOVER_VOICE = 'EXAVITQu4vr4xnSDxMaL';
+
 function resolveElevenLabsVoiceId(voice?: string): string {
   const v = (voice || '').trim();
-  if (!v) return process.env.ELEVENLABS_VOICE_ID || PERSONA_ELEVENLABS_VOICES.negotiator;
+  if (!v) return process.env.ELEVENLABS_VOICE_ID || AURA_DEFAULT_VOICE;
   const alias = PERSONA_ELEVENLABS_VOICES[v.toLowerCase()];
   if (alias) return alias;
   if (v.length >= 15 && !v.startsWith('mimo_')) return v;
-  return process.env.ELEVENLABS_VOICE_ID || PERSONA_ELEVENLABS_VOICES.negotiator;
+  return process.env.ELEVENLABS_VOICE_ID || AURA_DEFAULT_VOICE;
 }
 
 async function synthesizeElevenLabsFlash(text: string, voice?: string): Promise<Buffer> {
   const apiKey = process.env.ELEVENLABS_API_KEY;
   if (!apiKey) throw new Error('ELEVENLABS_API_KEY not set');
   const voiceId = resolveElevenLabsVoiceId(voice);
-  const modelId = process.env.ELEVENLABS_TTS_MODEL || 'eleven_flash_v2_5';
-  const url = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}/stream?optimize_streaming_latency=4&output_format=mp3_44100_128`;
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'xi-api-key': apiKey,
-      'Content-Type': 'application/json',
-      Accept: 'audio/mpeg',
+  const sr = isSerbian(text);
+  const modelId = sr ? 'eleven_v3' : process.env.ELEVENLABS_TTS_MODEL || 'eleven_flash_v2_5';
+  const post = async (vid: string) => fetch(
+    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(vid)}/stream?${sr ? '' : 'optimize_streaming_latency=4&'}output_format=mp3_44100_128`,
+    {
+      method: 'POST',
+      headers: {
+        'xi-api-key': apiKey,
+        'Content-Type': 'application/json',
+        Accept: 'audio/mpeg',
+      },
+      body: JSON.stringify({
+        text,
+        model_id: modelId,
+        ...(sr ? { language_code: 'sr' } : {}),
+        voice_settings: sr ? { stability: 0.5 } : { stability: 0.45, similarity_boost: 0.78, style: 0.15, use_speaker_boost: true },
+      }),
     },
-    body: JSON.stringify({
-      text,
-      model_id: modelId,
-      voice_settings: { stability: 0.45, similarity_boost: 0.78, style: 0.15, use_speaker_boost: true },
-    }),
-  });
+  );
+  let resp = await post(voiceId);
+  // Out-of-credit (401/403/429) on the primary voice → fall back to Sarah.
+  if (!resp.ok && voiceId === AURA_DEFAULT_VOICE && [401, 403, 429].includes(resp.status)) {
+    resp = await post(AURA_FAILOVER_VOICE);
+  }
   if (!resp.ok) {
     throw new Error(`ElevenLabs Flash ${resp.status}: ${(await resp.text()).slice(0, 180)}`);
   }
@@ -801,6 +817,8 @@ async function playMp3(mp3Buffer: Buffer): Promise<void> {
 }
 
 export async function speakText(text: string, voice?: string): Promise<void> {
+  const paige = await paigeSpeech(text, voice);
+  if (paige) return playWav(paige);
   // 1. Fastest path: ElevenLabs Flash v2.5 (~130-180ms TTFA)
   if (process.env.ELEVENLABS_API_KEY) {
     try {
@@ -866,9 +884,11 @@ export async function speakText(text: string, voice?: string): Promise<void> {
 
 /**
  * Synthesize speech and return the audio bytes (no playback, no process.exit).
- * Prefers ElevenLabs Flash v2.5 when configured, with MiMo TTS fallback.
+ * Uses the shared Aura voice before ElevenLabs and MiMo.
  */
 export async function synthesizeSpeech(text: string, voice?: string): Promise<Buffer> {
+  const paige = await paigeSpeech(text, voice);
+  if (paige) return paige;
   if (process.env.ELEVENLABS_API_KEY) {
     try {
       return await synthesizeElevenLabsFlash(text, voice);
@@ -931,6 +951,7 @@ export async function transcribeFile(audioPath: string): Promise<string> {
 // ─── List available TTS voices ─────────────────────────────────────────────
 
 export function listVoices(): void {
+  if (hasPaige()) console.log("  Paige · Cartesia Sonic 3.6 (default)");
   console.log(CHROME.bold('\n  Xiaomi MiMo TTS Voices\n'));
   console.log(chalk.hex(tokenHex('faint'))('  ' + 'ID'.padEnd(16) + 'Gender'.padEnd(10) + 'Language'));
   console.log(chalk.hex(tokenHex('faint'))('  ' + '\u2500'.repeat(36)));
@@ -994,11 +1015,15 @@ export async function dictationLoop(opts: LoopOptions = {}): Promise<void> {
       // ── Record with silence detection ──────────────────────────────
       console.log(OK('  ── Round ' + roundNum + ' ── Listening...\n'));
 
-      const recArgs = ['-r', String(SAMPLE_RATE), '-f', 'S16_LE', '-c', '1', '-t', 'raw',
-        ...(deviceId ? ['-D', deviceId] : []), rawPath];
-      const recorder = spawn('arecord', recArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+      // arecord only understands ALSA PCM names; PipeWire source names
+      // (alsa_input.*, bluez_*) need parec. Both produce raw s16le mono.
+      const recorder = deviceId
+        ? spawn('parec', ['-d', deviceId, '--rate=' + SAMPLE_RATE, '--format=s16le', '--channels=1', rawPath], { stdio: ['ignore', 'pipe', 'pipe'] })
+        : spawn('arecord', ['-r', String(SAMPLE_RATE), '-f', 'S16_LE', '-c', '1', '-t', 'raw', rawPath], { stdio: ['ignore', 'pipe', 'pipe'] });
 
       let stopped = false;
+      let hasSpeech = false;
+      let peak = 0;
       const silenceThreshold = 400;
       let lastSoundTime = Date.now();
       const startTime = Date.now();
@@ -1020,8 +1045,10 @@ export async function dictationLoop(opts: LoopOptions = {}): Promise<void> {
           fs.closeSync(fd);
 
           const level = rmsLevel(buf);
+          if (level > peak) peak = level;
           if (level > silenceThreshold) {
             lastSoundTime = Date.now();
+            hasSpeech = true;
           }
 
           const elapsed = Date.now() - startTime;
@@ -1045,6 +1072,13 @@ export async function dictationLoop(opts: LoopOptions = {}): Promise<void> {
       clearInterval(monitor);
 
       if (!running) break;
+
+      // Silent round: never send it upstream — it would burn STT quota for nothing
+      if (!hasSpeech) {
+        console.log(WARN('  (silence — skipped, peak ' + peak + ')\n'));
+        cleanup(tmpDir);
+        continue;
+      }
 
       // ── Convert raw to WAV ─────────────────────────────────────────
       if (!fs.existsSync(rawPath) || fs.statSync(rawPath).size < SAMPLE_RATE) {
@@ -1089,7 +1123,7 @@ export async function dictationLoop(opts: LoopOptions = {}): Promise<void> {
       if (cleaned) {
         console.log(chalk.hex(tokenHex('fg'))('  ' + cleaned));
         try {
-          await injectText(cleaned);
+          await injectText(cleaned, { submit: true });
           console.log(OK('  ✓ Injected\n'));
         } catch (err) {
           // Fallback to clipboard

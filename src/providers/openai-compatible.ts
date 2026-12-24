@@ -102,19 +102,24 @@ export class OpenAICompatibleProvider implements LLMProvider {
 
     // Kept for the 401 hint only — never logged, never sent anywhere but here.
     this.configuredKey = config.apiKey ?? resolveApiKey(config);
+    const resolvedBaseUrl = config.baseUrl ?? resolveBaseUrl(config);
+    const isQwenSub = (providerName ?? '') === 'Qwen Code (Subscription)'
+      || /api\.qwen\.ai/i.test(resolvedBaseUrl ?? '');
     this.client = new OpenAI({
       // openai v5+ throws on a missing key at construction; v4 sent an empty
       // Bearer. Keyless servers (Ollama, LM Studio) ignore the placeholder,
       // and a server that needs a key still answers 401, which is where the
       // hint below comes in.
       apiKey: this.configuredKey || 'no-key',
-      baseURL: config.baseUrl ?? resolveBaseUrl(config),
+      baseURL: resolvedBaseUrl,
       defaultHeaders: {
         'HTTP-Referer': 'https://github.com/DusanCar-sudo/aura-code',
         'X-Title': 'Aura CLI',
-        ...(/opencode\.ai\/zen\/go/i.test(config.baseUrl ?? resolveBaseUrl(config) ?? "")
+        ...(/opencode\.ai\/zen\/go/i.test(resolvedBaseUrl ?? "")
           ? { 'x-opencode-session': process.env.AURA_SESSION_ID || `aura-${process.pid}-${Date.now().toString(36)}` }
           : {}),
+        // Aliyun WAF answers 405 + HTML without a QwenCode/… agent.
+        ...(isQwenSub ? { 'User-Agent': 'QwenCode/0.5.0 (aura-code)' } : {}),
       },
     });
   }

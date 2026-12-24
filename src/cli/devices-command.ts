@@ -74,9 +74,9 @@ function buildPairUri(hosts: string[], port: number, code: string): string {
   return `aura://pair?${params.toString()}`;
 }
 
-function renderQr(payload: string): string | null {
+function renderQr(payload: string, level: 'L' | 'M' | 'Q' | 'H' = 'L'): string | null {
   try {
-    return execFileSync('qrencode', ['-t', 'ANSIUTF8', '-m', '1', payload], {
+    return execFileSync('qrencode', ['-t', 'ANSIUTF8', '-m', '1', '-l', level, payload], {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 3000,
     }).toString();
@@ -85,7 +85,80 @@ function renderQr(payload: string): string | null {
   }
 }
 
-function addNamedDevice(name: string, port: number): number {
+function qrLines(qr: string): string[] {
+  return qr.trimEnd().split('\n');
+}
+
+function visibleWidth(line: string): number {
+  // Strip SGR colour escapes emitted by qrencode; block glyphs are one column each.
+  return line.replace(/\x1b\[[0-9;]*m/g, '').length;
+}
+
+/**
+ * Pick the strongest error-correction level whose rendered QR fits the
+ * terminal viewport. A higher level survives a dropped/overwritten terminal
+ * line; the "black stripe" corruption that ate one row of the pairing QR was
+ * still decodable at M/H in testing. Prefer H, then Q, M, L.
+ */
+function bestFittingQr(
+  payload: string,
+  cols: number,
+  rows: number,
+): { qr: string; level: 'L' | 'M' | 'Q' | 'H' } | null {
+  for (const level of ['H', 'Q', 'M', 'L'] as const) {
+    const qr = renderQr(payload, level);
+    if (!qr) return null;
+    const lines = qrLines(qr);
+    const width = Math.max(...lines.map(visibleWidth)) + 4;
+    // Heading + blank + QR lines + blank + hint line + trailing newline row.
+    if (lines.length + 5 <= rows && width <= cols) return { qr, level };
+  }
+  return null;
+}
+
+/**
+ * Show the QR on the alternate screen, where the terminal has no scrollback
+ * to corrupt it, and wait until the user dismisses it. Restores the normal
+ * screen (and terminal modes) on Enter/q/Esc, Ctrl+C, or termination signals.
+ */
+function showQrAltScreen(qr: string): Promise<void> {
+  return new Promise(resolve => {
+    const out = process.stdout;
+    const stdin = process.stdin as typeof process.stdin & {
+      isRaw?: boolean;
+      setRawMode?: (mode: boolean) => void;
+    };
+    let finished = false;
+    const wasRaw = Boolean(stdin.isRaw);
+    const cleanup = (): void => {
+      if (finished) return;
+      finished = true;
+      process.removeListener('SIGINT', onSignal);
+      process.removeListener('SIGTERM', onSignal);
+      stdin.removeListener('data', onData);
+      try { stdin.setRawMode?.(wasRaw); } catch { /* ignore */ }
+      try { stdin.pause(); } catch { /* ignore */ }
+      try { out.write('\x1b[?25h\x1b[?1049l'); } catch { /* ignore */ }
+      resolve();
+    };
+    const onSignal = (): void => cleanup();
+    const onData = (chunk: Buffer | string): void => {
+      const text = chunk.toString();
+      if (/[\r\nq\x1b\x03]/.test(text)) cleanup();
+    };
+    process.once('SIGINT', onSignal);
+    process.once('SIGTERM', onSignal);
+    try { stdin.setRawMode?.(true); } catch { /* ignore */ }
+    stdin.on('data', onData);
+    try { stdin.resume(); } catch { /* ignore */ }
+    out.write('\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H');
+    out.write('  Scan this QR code in Aura Droid (one-time permanent setup):\n\n');
+    out.write(qrLines(qr).map(line => '    ' + line).join('\n') + '\n');
+    out.write('\n  Press Enter, q or Esc when done — the link and manual code will appear below.\n');
+  });
+}
+
+async function addNamedDevice(name: string, port: number): Promise<number> {
   if (!name.trim()) {
     console.error(ERR('\n  Give the device a name, e.g. aura devices add "Mum\'s phone"\n'));
     return 1;
@@ -109,11 +182,24 @@ function addNamedDevice(name: string, port: number): number {
 
   heading(`Pairing "${pairing.name}"`);
   if (qr) {
-    console.log('  Scan this QR code in Aura Droid (one-time permanent setup):\n');
-    for (const line of qr.trimEnd().split('\n')) {
-      console.log('    ' + line);
+    const interactive = Boolean(process.stdout.isTTY && process.stdin.isTTY);
+    let shown = false;
+    if (interactive) {
+      const cols = process.stdout.columns ?? 80;
+      const rows = process.stdout.rows ?? 24;
+      const fit = bestFittingQr(pairUri, cols, rows);
+      if (fit) {
+        await showQrAltScreen(fit.qr);
+        shown = true;
+      }
     }
-    console.log('');
+    if (!shown) {
+      // Non-interactive or a pane too small for the strongest codes. Level M
+      // already recovers the one-line stripe that prompted this fix.
+      const safeQr = renderQr(pairUri, 'M') ?? qr;
+      console.log('  Scan this QR code in Aura Droid (one-time permanent setup):\n');
+      process.stdout.write(qrLines(safeQr).map(line => '    ' + line).join('\n') + '\n\n');
+    }
   }
   console.log('  Or paste / open this link on the phone:\n');
   console.log('    ' + CYAN(pairUri) + '\n');

@@ -52,7 +52,10 @@ export class SwaySession {
   async send(req: Record<string, unknown>): Promise<SidecarReply> {
     try {
       switch (req.cmd) {
-        case 'capture': return await this.capture(String(req.path), Number(req.max_pixels) || 1_100_000);
+        case 'capture': return await this.capture(
+          String(req.path), Number(req.max_pixels) || 1_100_000,
+          String(req.format ?? 'png').toLowerCase(), Number(req.quality) || 82,
+        );
         case 'accessibility_tree': return { ok: false, error: 'no accessibility tree on the sway backend; use screenshots (AURA_SCREEN_BACKEND=sidecar for AT-SPI)' };
         case 'move': await this.sway(this.at(req)); return { ok: true };
         case 'click': {
@@ -107,14 +110,24 @@ export class SwaySession {
     return { name: o.name, ...o.rect };
   }
 
-  private async capture(path: string, maxPixels: number): Promise<SidecarReply> {
+  private async capture(path: string, maxPixels: number, format: string, quality: number): Promise<SidecarReply> {
     const out = await this.focusedOutput();
     this.origin = { x: out.x, y: out.y };
     this.width = out.width; this.height = out.height;
     const scale = Math.min(1, Math.sqrt(maxPixels / (out.width * out.height)));
-    await run('grim', ['-o', out.name, '-s', String(scale), path]);
+    const args = ['-o', out.name, '-s', String(scale)];
+    let mime = 'image/png';
+    if (format === 'jpeg' || format === 'jpg') {
+      args.push('-t', 'jpeg', '-q', String(quality));
+      mime = 'image/jpeg';
+    } else if (format === 'png') {
+      args.push('-t', 'png');
+    } else {
+      throw new Error(`unsupported capture format: ${format}`);
+    }
+    await run('grim', [...args, path]);
     return {
-      ok: true, path,
+      ok: true, path, mime,
       source_width: out.width, source_height: out.height,
       width: Math.floor(out.width * scale), height: Math.floor(out.height * scale),
     };

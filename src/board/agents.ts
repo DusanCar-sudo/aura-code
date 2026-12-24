@@ -36,7 +36,7 @@ export interface AgentPreset {
 }
 
 /** Tools that only look. Shared by every read-only preset below. */
-const OBSERVE = ['read_file', 'list_dir', 'search_code', 'git'];
+const OBSERVE = ['read_file', 'list_dir', 'search_code', 'git', 'skills_list', 'skill_view'];
 
 export const AGENT_PRESETS: Record<BoardAgent, AgentPreset> = {
   aura: {
@@ -57,7 +57,7 @@ export const AGENT_PRESETS: Record<BoardAgent, AgentPreset> = {
     label: 'Coder',
     description: 'Edits files, runs commands and tests.',
     permission: 'auto',
-    allowedTools: [...OBSERVE, 'edit_file', 'write_file', 'run_shell', 'run_tests'],
+    allowedTools: [...OBSERVE, 'edit_file', 'write_file', 'run_shell', 'run_tests', 'skill_manage'],
   },
   reviewer: {
     id: 'reviewer',

@@ -113,6 +113,10 @@ export function parseFrontmatter(content: string): Frontmatter {
 
 function scalar(raw: string): string | number | boolean {
   const v = raw.trim();
+  // Agent-authored YAML uses JSON-compatible double-quoted scalars.
+  if (v.startsWith('"') && v.endsWith('"')) {
+    try { return JSON.parse(v); } catch { /* tolerate older, non-JSON escapes */ }
+  }
   if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
     return v.slice(1, -1);
   }

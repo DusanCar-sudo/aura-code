@@ -347,7 +347,7 @@ export async function runKnowledgeGapPass(opts: GapPassOptions): Promise<GapPass
       maxTurns: opts.researchTurns ?? 5,
       disableSpawn: true,
       skipInspector: true,
-      allowedTools: ['web_search', 'web_fetch', 'read_file', 'search_code', 'list_dir'],
+      allowedTools: ['web_search', 'web_fetch', 'read_file', 'search_code', 'list_dir', 'skills_list', 'skill_view'],
       abortSignal: opts.abortSignal,
       budget: opts.budget,
       // Depth 1. A gap pass that could trigger its own gap pass is a way to

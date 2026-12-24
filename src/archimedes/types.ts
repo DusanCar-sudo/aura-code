@@ -20,8 +20,15 @@ export interface CompetenceLevel {
   taskPattern: string;
   /** Fraction of Archimedes attempts that succeeded, in [0, 1]. */
   successRate: number;
-  /** Total Archimedes attempts recorded for this pattern. */
+  /**
+   * Archimedes attempts recorded for this pattern whose verdict actually
+   * judged the model (conclusive attempts). Episodes where the verifier
+   * abstained or was unreachable are excluded — they say nothing about the
+   * model, and counting them would let verifier outages drag the score down.
+   */
   attemptCount: number;
+  /** Attempts excluded from the rate because the verifier never judged them (abstain/unreachable). */
+  inconclusiveCount?: number;
   /** Unix timestamp (ms) when this level was last updated. */
   lastUpdated: number;
   /** Recent exemplars that informed the success rate. */
@@ -93,6 +100,14 @@ export interface ArchimedesConfig {
    * — see benchmark/escalation.
    */
   verifierModel?: string;
+  /**
+   * Wall-clock budget for one verifier call. The verifier is an independent
+   * dependency: a hung call would otherwise hang the whole run (the Archimedes
+   * deadline only wraps the small model's loop, not the verifier). A timed-out
+   * call yields verdict 'unreachable', which the fail-safe lattice escalates.
+   * Defaults to 60 000 ms.
+   */
+  verifierTimeoutMs?: number;
 }
 
 /** Sensible defaults for local Ollama + Qwen coder 1.5B. */
@@ -105,6 +120,7 @@ export const DEFAULT_ARCHIMEDES_CONFIG: ArchimedesConfig = {
   enabled: true,
   epsilonProbeRate: 0.05,
   deadlineMs: 180_000,
+  verifierTimeoutMs: 60_000,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

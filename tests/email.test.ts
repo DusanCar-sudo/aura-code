@@ -43,6 +43,23 @@ describe('emailTool — send', () => {
     const r = await emailTool({ action: 'send', to: 'test@test.com', subject: 'test', body: 'hello' });
     expect(r).toContain('Error');
   });
+
+  it('rejects a from address Aura cannot send as', async () => {
+    const r = await emailTool({ action: 'send', to: 'test@test.com', subject: 'test', body: 'hello', from: 'nobody@evil.com' });
+    expect(r).toContain('Error');
+  });
+
+  it('accepts aura@leanproiq.com as a send-as address', async () => {
+    const r = await emailTool({ action: 'send', to: 'test@test.com', subject: 'test', body: 'hello', from: 'aura@leanproiq.com' });
+    // No mail command is installed, so it must fail on the mail program —
+    // never on the send-as address.
+    expect(r).toContain('Error: No mail command found');
+  });
+
+  it('sends without a from address as before (default account)', async () => {
+    const r = await emailTool({ action: 'send', to: 'test@test.com', subject: 'test', body: 'hello' });
+    expect(r).toContain('Error: No mail command found');
+  });
 });
 
 describe('emailTool — read', () => {

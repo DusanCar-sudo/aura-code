@@ -21,7 +21,7 @@ import * as path from 'path';
 import { execFileSync } from 'child_process';
 import type { ToolDefinition } from '../providers/types.js';
 import { renderPdf, renderPng, countPdfPages, type PageFormat } from '../design/render.js';
-import { resolveInRoot, PathJailError } from '../safety/path-jail.js';
+import { resolveToolPath, PathJailError } from '../safety/path-jail.js';
 import { extractPdfText } from './pdf-text.js';
 import { templateCss, templateNames, templateDescription, type TemplateName } from '../design/templates/index.js';
 
@@ -80,7 +80,7 @@ export async function documentTool(input: DocumentInput, cwd: string): Promise<s
   if (!input.path) return 'Error: document needs a path.';
 
   let src: string;
-  try { src = resolveInRoot(cwd, input.path); }
+  try { src = resolveToolPath(cwd, input.path); }
   catch (e) { if (e instanceof PathJailError) return `Error: ${e.message}`; throw e; }
   if (!fs.existsSync(src)) return `Error: file not found: ${input.path}`;
 
@@ -232,7 +232,7 @@ function template(name?: string): string {
 
 function outPath(input: DocumentInput, cwd: string, src: string, ext: string): string {
   if (input.output) {
-    try { return resolveInRoot(cwd, input.output); }
+    try { return resolveToolPath(cwd, input.output); }
     catch (e) { if (e instanceof PathJailError) throw new Error(e.message); throw e; }
   }
   return src.replace(/\.[^.]+$/, '') + ext;

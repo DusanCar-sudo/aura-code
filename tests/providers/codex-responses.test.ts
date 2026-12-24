@@ -9,6 +9,8 @@ import {
   codexEffort,
   sseEvents,
 } from '../../src/providers/codex.js';
+import { accountFile, loginAccountState } from '../../src/providers/accounts.js';
+import { resolveCodexLogin } from '../../src/providers/login-auth.js';
 import type { HistoryMessage, StreamChunk, ToolDefinition } from '../../src/providers/types.js';
 
 const TOOLS: ToolDefinition[] = [{
@@ -180,6 +182,8 @@ describe('CodexProvider.stream', () => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'aura-codex-'));
     originalHome = process.env.HOME;
     process.env.HOME = home;
+    vi.stubEnv('AURA_HOME', path.join(home, '.aura'));
+    vi.stubEnv('CODEX_HOME', path.join(home, '.codex'));
     const authFile = path.join(home, '.codex', 'auth.json');
     fs.mkdirSync(path.dirname(authFile), { recursive: true });
     fs.writeFileSync(authFile, JSON.stringify({
@@ -200,13 +204,14 @@ describe('CodexProvider.stream', () => {
       for (const [k, v] of Object.entries((init.headers ?? {}) as Record<string, string>)) {
         headers[k.toLowerCase()] = v;
       }
-      calls.push({ url: String(url), headers, body: JSON.parse(String(init.body)) });
+      calls.push({ url: String(url), headers, body: url.endsWith('/oauth/token') ? String(init.body) : JSON.parse(String(init.body)) });
       return respond();
     });
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     if (originalHome === undefined) delete process.env.HOME;
     else process.env.HOME = originalHome;
     fs.rmSync(home, { recursive: true, force: true });
@@ -219,6 +224,93 @@ describe('CodexProvider.stream', () => {
     }
     return chunks;
   };
+
+  function addAccount(label: string, tokens: object) {
+    const file = accountFile('codex', label);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ tokens }));
+    return file;
+  }
+
+  it('rotates a limited account and shares the cooldown with another provider instance', async () => {
+    addAccount('first', { access_token: 'first-token', account_id: 'first-account' });
+    addAccount('second', { access_token: 'second-token', account_id: 'second-account' });
+    const secondResponse = respond;
+    respond = () => calls.at(-1)?.headers.authorization === 'Bearer first-token'
+      ? new Response(JSON.stringify({ error: { message: 'usage limit', resets_in_seconds: 7200 } }), { status: 429 })
+      : secondResponse();
+    await collect(new CodexProvider({ model: 'gpt-6.2-astra' }));
+    await collect(new CodexProvider({ model: 'gpt-6.2-astra' }));
+    expect(calls.map(call => call.headers['chatgpt-account-id'])).toEqual(['first-account', 'second-account', 'second-account']);
+    expect(loginAccountState('codex', 'first')).toMatch(/cooldown 120m/);
+  });
+
+  it('rotates on a streamed usage error before sending any output', async () => {
+    addAccount('first', { access_token: 'first-token' });
+    addAccount('second', { access_token: 'second-token' });
+    const success = respond;
+    respond = () => calls.length === 1
+      ? new Response(sse([{ type: 'error', code: 'usage_limit_reached', message: 'usage limit' }]))
+      : success();
+    const chunks = await collect(new CodexProvider({ model: 'gpt-6.2-astra' }));
+    expect(chunks.at(-1)).toMatchObject({ type: 'done', response: { text: 'Hello' } });
+    expect(calls.map(call => call.headers.authorization)).toEqual(['Bearer first-token', 'Bearer second-token']);
+  });
+
+  it('retries the same request on a second login after an unrecoverable 401', async () => {
+    addAccount('first', { access_token: 'bad', refresh_token: 'expired' });
+    addAccount('second', { access_token: 'good' });
+    const success = respond;
+    respond = () => calls.length < 3 ? new Response('{}', { status: 401 }) : success();
+    await collect(new CodexProvider({ model: 'gpt-6.2-astra' }));
+    expect(calls[1]?.url).toMatch(/oauth\/token$/);
+    expect(calls[2]?.headers.authorization).toBe('Bearer good');
+    expect(calls[2]?.body).toEqual(calls[0]?.body);
+    expect(loginAccountState('codex', 'first')).toContain('cooldown');
+    expect(loginAccountState('codex', 'second')).toBe('active');
+  });
+
+  it.each([
+    { type: 'error', status_code: 401, error: { message: 'session rejected' } },
+    { type: 'response.failed', response: { error: { code: 'token_invalidated' } } },
+    { type: 'error', status: 429, error: { resets_in_seconds: 7200 } },
+  ])('handles streamed account failures with nested details: %j', async failure => {
+    addAccount('first', { access_token: 'bad' });
+    addAccount('second', { access_token: 'good' });
+    const success = respond;
+    respond = () => calls.length === 1 ? new Response(sse([failure])) : success();
+    await collect(new CodexProvider({ model: 'gpt-6.2-astra' }));
+    expect(calls.map(c => c.headers.authorization)).toEqual(['Bearer bad', 'Bearer good']);
+    expect(calls[1]?.body).toEqual(calls[0]?.body);
+    if ('status' in failure) expect(loginAccountState('codex', 'first')).toContain('120m');
+  });
+
+  it('keeps the final streamed authentication error when no account is left', async () => {
+    addAccount('only', { access_token: 'bad' });
+    respond = () => new Response(sse([{ type: 'error', status: 401, message: 'revoked' }]));
+    await expect(collect(new CodexProvider({ model: 'gpt-6.2-astra' }))).rejects.toMatchObject({ status: 401 });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('never replays a response after it has emitted text', async () => {
+    addAccount('first', { access_token: 'bad' });
+    addAccount('second', { access_token: 'good' });
+    respond = () => new Response(sse([...textEvents(['already visible']), { type: 'error', status: 429 }]));
+    await expect(collect(new CodexProvider({ model: 'gpt-6.2-astra' }))).rejects.toMatchObject({ status: 429 });
+    expect(calls).toHaveLength(1);
+    expect(loginAccountState('codex', 'second')).toBe('active');
+  });
+
+  it('serializes refreshes and stores the rotated grant under only its own label', async () => {
+    const file = addAccount('first', { access_token: 'rejected', refresh_token: 'old-grant', account_id: 'first-account' });
+    const other = addAccount('second', { access_token: 'other', refresh_token: 'other-grant' });
+    respond = () => new Response(JSON.stringify({ access_token: 'fresh', refresh_token: 'replacement' }));
+    const results = await Promise.all([resolveCodexLogin('first', 'rejected'), resolveCodexLogin('first', 'rejected')]);
+    expect(results.map(login => login?.accessToken)).toEqual(['fresh', 'fresh']);
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).tokens.refresh_token).toBe('replacement');
+    expect(JSON.parse(fs.readFileSync(other, 'utf8')).tokens.refresh_token).toBe('other-grant');
+  });
 
   it('posts to /responses with the load-bearing flags and the session headers', async () => {
     const provider = new CodexProvider({ model: 'gpt-6.2-astra' });

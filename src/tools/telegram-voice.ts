@@ -1,3 +1,5 @@
+import { paigeSpeech } from './cartesia.js';
+import { isSerbian } from './serbian-speech.js';
 // ─────────────────────────────────────────────────────────────────────────────
 // Telegram voice messages — download, transcribe, synthesize, send
 // ─────────────────────────────────────────────────────────────────────────────
@@ -70,20 +72,28 @@ export async function downloadTelegramFile(token: string, fileId: string): Promi
 }
 
 /**
- * Calls Groq's text-to-speech endpoint (Orpheus) and returns raw audio bytes.
- * Orpheus only outputs 'wav'; the toOggOpus() helper transcodes to Ogg/Opus
- * for Telegram's inline voice bubble rendering.
+ * Calls ElevenLabs text-to-speech and returns raw audio bytes (mp3).
+ * Groq TTS is dead for this account: playai-tts was decommissioned and
+ * canopylabs/orpheus-v1-english requires console terms acceptance.
+ * The toOggOpus() helper transcodes to Ogg/Opus for Telegram's voice bubble.
  */
 export async function textToSpeech(text: string, apiKey: string): Promise<Buffer> {
   const truncated = text.length > VOICE_TTS_CHAR_LIMIT
     ? text.slice(0, VOICE_TTS_CHAR_LIMIT) + '... see full message above for the rest.'
     : text;
+  const paige = await paigeSpeech(truncated);
+  if (paige) return paige;
 
+  // Groq TTS is dead for this account (playai-tts decommissioned,
+  // orpheus-v1-english gated behind console terms acceptance) — fall
+  // back to ElevenLabs, whose key/voice/model live in keys.json/.env.
+  const elKey = process.env.ELEVENLABS_API_KEY || apiKey || '';
+  const elVoice = process.env.ELEVENLABS_VOICE_ID || 'irzJNDCo2SzXrIpo6Yd6'; // Ms O (Sarah if out of credit)
+  const elModel = process.env.ELEVENLABS_TTS_MODEL || process.env.ELEVENLABS_MODEL_ID || 'eleven_flash_v2_5';
+  if (!elKey) throw new Error('No ELEVENLABS_API_KEY available for TTS');
   const body = JSON.stringify({
-    model: 'canopylabs/orpheus-v1-english',
-    voice: 'autumn',
-    input: truncated,
-    response_format: 'wav',
+    text: truncated,
+    ...(isSerbian(text) ? { model_id: 'eleven_v3', language_code: 'sr' } : { model_id: elModel }),
   });
 
   const outPath = path.join(os.tmpdir(), `tts-out-${randomUUID()}.wav`);
@@ -94,18 +104,18 @@ export async function textToSpeech(text: string, apiKey: string): Promise<Buffer
     // separately via -o on failure so the real message can still surface.
     await execAsync(
       `curl -sS -f -X POST ` +
-      `-H "Authorization: Bearer ${apiKey}" ` +
+      `-H "xi-api-key: ${elKey}" ` +
       `-H "Content-Type: application/json" ` +
       `-d '${shellEscape(body)}' ` +
-      `-o "${outPath}" "https://api.groq.com/openai/v1/audio/speech"`,
+      `-o "${outPath}" "https://api.elevenlabs.io/v1/text-to-speech/${elVoice}"`,
       { timeout: 60_000 },
     );
   } catch (e: any) {
     // Re-run without -f to capture the actual error body for a useful message.
     try {
       await execAsync(
-        `curl -sS -X POST -H "Authorization: Bearer ${apiKey}" -H "Content-Type: application/json" ` +
-        `-d '${shellEscape(body)}' -o "${errPath}" "https://api.groq.com/openai/v1/audio/speech"`,
+        `curl -sS -X POST -H "xi-api-key: ${elKey}" -H "Content-Type: application/json" ` +
+        `-d '${shellEscape(body)}' -o "${errPath}" "https://api.elevenlabs.io/v1/text-to-speech/${elVoice}"`,
         { timeout: 60_000 },
       );
       const errBody = fs.existsSync(errPath) ? fs.readFileSync(errPath, 'utf8') : '';

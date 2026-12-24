@@ -21,7 +21,7 @@
 
 import chalk from 'chalk';
 import { FAINT_HEX, TEXT_DIM_HEX, TEXT_HEX } from './diamond.js';
-import { loadProjectSkills, type ProjectSkill } from '../plugins/project-skills.js';
+import { loadAgentSkills, type ProjectSkill } from '../plugins/project-skills.js';
 import type { ReplCommandResult } from './repl-session-commands.js';
 import { emit } from '../commands/surface.js';
 
@@ -41,7 +41,7 @@ export type SkillLoader = (projectRoot: string) => ProjectSkill[];
 export function handleSkillsCommand(
   input: string,
   c: SkillsCommandCtx,
-  load: SkillLoader = loadProjectSkills,
+  load: SkillLoader = loadAgentSkills,
 ): ReplCommandResult | null {
   if (input !== ':skills' && !input.startsWith(':skills ')) return null;
 
@@ -52,7 +52,7 @@ export function handleSkillsCommand(
     emit(chalk.hex(TEXT_DIM_HEX)(
       '\n  No skills loaded.\n' +
       '  Install some with:  npx skills@latest add <owner>/<repo>\n' +
-      '  Aura reads .agents/skills/<name>/SKILL.md and .claude/skills/<name>/SKILL.md.\n',
+      '  Aura reads project skills and the shared Aura Harness skill directories.\n',
     ));
     return { handled: true };
   }
@@ -75,14 +75,14 @@ export function handleSkillsCommand(
   for (const s of shown) {
     emit(
       chalk.hex(TEXT_HEX)('  ' + s.name.padEnd(width)) +
-      chalk.hex(TEXT_DIM_HEX)('  ' + s.description),
+      chalk.hex(TEXT_DIM_HEX)(`  [${s.origin ?? 'project'}] ${s.description}`),
     );
   }
 
   // The routing rule, not a usage hint: these are offered to the model as a
   // catalog, and it reads the body only when a task matches one.
   emit(chalk.hex(FAINT_HEX)(
-    '\n  Names and descriptions are in the system prompt; the agent reads a\n' +
+    '\n  Each task gets matching descriptions; the agent reads a\n' +
     '  skill\'s SKILL.md only when a task matches it.\n',
   ));
   return { handled: true };

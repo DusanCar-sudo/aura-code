@@ -318,6 +318,7 @@ function applySlashSelection(run: boolean): boolean {
   const cmd = slashMatches()[slashSelected];
   if (!cmd) return false;
   slashDrawnRows = 0;
+  if (stageSkillSelection(cmd)) return true;
   if (run) {
     inputBuffer = ''; cursorPos = 0;
     redrawLiveView();
@@ -326,6 +327,20 @@ function applySlashSelection(run: boolean): boolean {
     inputBuffer = cmd.id + ' '; cursorPos = inputBuffer.length;
     redrawLiveView();
   }
+  return true;
+}
+
+function stageSkillSelection(cmd: PaletteCommand): boolean {
+  if (cmd.skillPath) {
+    inputBuffer = `Use the ${cmd.label} skill at ${JSON.stringify(cmd.skillPath)} for this task: `;
+  } else if (cmd.id === '/skills' && helpCommands.some(command => command.skillPath)) {
+    inputBuffer = '/skills ';
+  } else {
+    return false;
+  }
+  slashDismissedFor = null;
+  cursorPos = inputBuffer.length;
+  redrawLiveView();
   return true;
 }
 
@@ -1606,7 +1621,7 @@ function handleChar(ch: string): void {
       if (commands[overlaySelected]) {
         const cmd = commands[overlaySelected];
         closeOverlay();
-        if (onEnter) onEnter(cmd.id);
+        if (!stageSkillSelection(cmd) && onEnter) onEnter(cmd.id);
       }
       return;
     }

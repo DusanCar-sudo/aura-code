@@ -37,7 +37,11 @@ export const COMPUTER_DEFINITION: ToolDefinition = {
     + 'Actions also include accessibility_tree, which reads native Linux accessibility semantics. '
     + 'ALWAYS take a screenshot first and read coordinates off that image — x/y are in the '
     + 'coordinates of the screenshot you were shown, not the raw screen. Take another screenshot '
-    + 'after anything you expect to change the screen, and check it did.',
+    + 'after anything you expect to change the screen, and check it did. '
+    + 'Several calls in one reply run in order, so batch actions whose targets you already know '
+    + '(for example click a field, type into it, then press key) rather than spending a turn '
+    + 'between each. A post-action frame is captured in the background, so asking for a screenshot '
+    + 'next is fast.',
   parameters: {
     type: 'object',
     properties: {
@@ -74,6 +78,34 @@ let sidecar: Screen | null = null;
 /** Geometry of the most recent capture — how image coordinates are converted.
  *  Null until the first screenshot, which is why positional actions demand one. */
 let lastCapture: CaptureGeometry | null = null;
+
+/** Every action that can move the pointer, type or scroll may change the next
+ *  screen. They bump screenEpoch so a capture started before the action can
+ *  never pass for a post-action frame. */
+const INPUT_ACTIONS = new Set(['move', 'click', 'double_click', 'right_click', 'drag', 'type', 'key', 'scroll']);
+
+interface CapturedFrame {
+  epoch: number;
+  b64: string;
+  mime: string;
+  geometry: CaptureGeometry;
+}
+
+/** Capture state is keyed by epoch: invalidate() bumps it and drops the cached
+ *  frame, and any in-flight prefetch from an earlier epoch is ignored when it
+ *  lands. Only one capture runs at a time so SwaySession's origin update from
+ *  one output cannot be overwritten by an older capture finishing later. */
+let screenEpoch = 0;
+let cachedFrame: CapturedFrame | null = null;
+let prefetching: { epoch: number; promise: Promise<void> } | null = null;
+let captureChain: Promise<void> = Promise.resolve();
+let captureSeq = 0;
+
+function resetScreenState(): void {
+  screenEpoch++;
+  cachedFrame = null;
+  prefetching = null;
+}
 
 /** Set by the CLI when --computer was passed, and by the :compon / :compoff
  *  toggle. Separate from the env var on purpose; see screen/disclosure.ts for
@@ -112,7 +144,13 @@ export function isComputerSessionLive(): boolean { return sidecar !== null; }
 
 /** Release the child process and its uinput/portal handles. */
 export async function closeComputer(): Promise<void> {
-  if (sidecar) { await sidecar.stop(); sidecar = null; lastCapture = null; }
+  if (sidecar) {
+    const sc = sidecar;
+    sidecar = null;
+    resetScreenState();
+    await sc.stop();
+    lastCapture = null;
+  }
 }
 
 export async function computerTool(input: ComputerInput): Promise<ToolOutput> {
@@ -147,110 +185,130 @@ export async function computerTool(input: ComputerInput): Promise<ToolOutput> {
       await sidecar.start();
     }
 
-    switch (action) {
-      case 'screenshot': return await screenshot(sidecar);
-
-      case 'accessibility_tree': {
-        const r = await sidecar.send({
-          cmd: 'accessibility_tree',
-          max_depth: input.max_depth ?? 8,
-          max_nodes: input.max_nodes ?? 300,
-          include_hidden: input.include_hidden ?? false,
-        });
-        if (!r.ok) return `Error: ${r.error ?? 'accessibility tree failed'}`;
-        return {
-          text: `Native accessibility tree (${r.nodes ?? 0} nodes, Linux AT-SPI). `
-            + 'Node bounds are in physical screen coordinates. Use names, roles, states and actions '
-            + 'to choose targets; use screenshot coordinates when calling click.\n'
-            + JSON.stringify(r.tree ?? [], null, 2),
-        };
-      }
-
-      case 'move': {
-        const p = await point(input);
-        await sidecar.send({ cmd: 'move', ...p });
-        return `Moved to (${input.x}, ${input.y}).`;
-      }
-
-      case 'click': case 'double_click': case 'right_click': {
-        const p = await point(input);
-        const button = action === 'right_click' ? 'right' : 'left';
-        const count = action === 'double_click' ? 2 : 1;
-        await sidecar.send({ cmd: 'click', button, count, ...p });
-        return `${label(action)} at (${input.x}, ${input.y}). `
-          + 'Take a screenshot to confirm it did what you expected.';
-      }
-
-      case 'drag': {
-        if (!num(input.x) || !num(input.y) || !num(input.to_x) || !num(input.to_y)) {
-          return 'Error: drag needs x, y, to_x and to_y in screenshot coordinates.';
-        }
-        const g = requireCapture();
-        const from = imageToLogical(input.x!, input.y!, g);
-        const to = imageToLogical(input.to_x!, input.to_y!, g);
-        await sidecar.send({ cmd: 'drag', x1: from.x, y1: from.y, x2: to.x, y2: to.y });
-        return `Dragged (${input.x}, ${input.y}) → (${input.to_x}, ${input.to_y}).`;
-      }
-
-      case 'type': {
-        if (typeof input.text !== 'string' || input.text === '') {
-          return 'Error: type needs non-empty text.';
-        }
-        const r = await sidecar.send({ cmd: 'type', text: input.text });
-        // Reported rather than dropped: a half-typed string the model cannot
-        // detect is worse than a refusal, because it will carry on regardless.
-        return r.unsupported
-          ? `Typed, but these characters are not on the keymap and were skipped: `
-            + `${String(r.unsupported)}. The typed text is therefore incomplete — `
-            + 'screenshot to see what actually landed.'
-          : `Typed ${input.text.length} character(s).`;
-      }
-
-      case 'key': {
-        if (!input.combo) return 'Error: key needs a combo, e.g. "ctrl+t".';
-        const r = await sidecar.send({ cmd: 'key', combo: input.combo });
-        if (!r.ok) return `Error: ${r.error ?? 'key failed'}`;
-        return `Pressed ${input.combo}.`;
-      }
-
-      case 'scroll': {
-        const dy = Number(input.dy ?? 0), dx = Number(input.dx ?? 0);
-        if (!dy && !dx) return 'Error: scroll needs dy and/or dx (wheel clicks).';
-        if (num(input.x) && num(input.y)) {
-          const p = await point(input);           // scroll where the model is looking
-          await sidecar.send({ cmd: 'move', ...p });
-        }
-        await sidecar.send({ cmd: 'scroll', dy, dx });
-        return `Scrolled dy=${dy} dx=${dx}.`;
-      }
-
-      default:
-        return `Error: unknown computer action "${input.action}". `
-          + 'Use screenshot, accessibility_tree, click, double_click, right_click, move, drag, type, key, scroll or remember.';
+    const sc = sidecar;
+    const changesScreen = INPUT_ACTIONS.has(action);
+    if (changesScreen) invalidateScreen();
+    try {
+      return await performAction(sc, action, input);
+    } finally {
+      // The model is about to spend a turn thinking; use that time to capture
+      // the post-action screen so the next screenshot is ready when it asks.
+      if (changesScreen) prefetchScreen(sc);
     }
   } catch (e) {
     // A dead sidecar must not poison every later call with a stale handle.
     const msg = e instanceof Error ? e.message : String(e);
-    if (sidecar && !sidecar.running) { sidecar = null; lastCapture = null; }
+    if (sidecar && !sidecar.running) {
+      sidecar = null;
+      resetScreenState();
+      lastCapture = null;
+    }
     return `Error: ${msg}`;
   }
 }
 
+/** Run the validated action against the active screen backend. */
+async function performAction(sc: Screen, action: string, input: ComputerInput): Promise<ToolOutput> {
+  switch (action) {
+    case 'screenshot': return await screenshot(sc);
+
+    case 'accessibility_tree': {
+      const r = await sc.send({
+        cmd: 'accessibility_tree',
+        max_depth: input.max_depth ?? 8,
+        max_nodes: input.max_nodes ?? 300,
+        include_hidden: input.include_hidden ?? false,
+      });
+      if (!r.ok) return `Error: ${r.error ?? 'accessibility tree failed'}`;
+      return {
+        text: `Native accessibility tree (${r.nodes ?? 0} nodes, Linux AT-SPI). `
+          + 'Node bounds are in physical screen coordinates. Use names, roles, states and actions '
+          + 'to choose targets; use screenshot coordinates when calling click.\n'
+          + JSON.stringify(r.tree ?? [], null, 2),
+      };
+    }
+
+    case 'move': {
+      const p = await point(input);
+      await sc.send({ cmd: 'move', ...p });
+      return `Moved to (${input.x}, ${input.y}).`;
+    }
+
+    case 'click': case 'double_click': case 'right_click': {
+      const p = await point(input);
+      const button = action === 'right_click' ? 'right' : 'left';
+      const count = action === 'double_click' ? 2 : 1;
+      await sc.send({ cmd: 'click', button, count, ...p });
+      return `${label(action)} at (${input.x}, ${input.y}). `
+        + 'Take a screenshot to confirm it did what you expected — the post-action '
+        + 'frame is already being captured, so it returns immediately.';
+    }
+
+    case 'drag': {
+      if (!num(input.x) || !num(input.y) || !num(input.to_x) || !num(input.to_y)) {
+        return 'Error: drag needs x, y, to_x and to_y in screenshot coordinates.';
+      }
+      const g = requireCapture();
+      const from = imageToLogical(input.x!, input.y!, g);
+      const to = imageToLogical(input.to_x!, input.to_y!, g);
+      await sc.send({ cmd: 'drag', x1: from.x, y1: from.y, x2: to.x, y2: to.y });
+      return `Dragged (${input.x}, ${input.y}) → (${input.to_x}, ${input.to_y}).`;
+    }
+
+    case 'type': {
+      if (typeof input.text !== 'string' || input.text === '') {
+        return 'Error: type needs non-empty text.';
+      }
+      const r = await sc.send({ cmd: 'type', text: input.text });
+      // Reported rather than dropped: a half-typed string the model cannot
+      // detect is worse than a refusal, because it will carry on regardless.
+      return r.unsupported
+        ? `Typed, but these characters are not on the keymap and were skipped: `
+          + `${String(r.unsupported)}. The typed text is therefore incomplete — `
+          + 'screenshot to see what actually landed.'
+        : `Typed ${input.text.length} character(s).`;
+    }
+
+    case 'key': {
+      if (!input.combo) return 'Error: key needs a combo, e.g. "ctrl+t".';
+      const r = await sc.send({ cmd: 'key', combo: input.combo });
+      if (!r.ok) return `Error: ${r.error ?? 'key failed'}`;
+      return `Pressed ${input.combo}.`;
+    }
+
+    case 'scroll': {
+      const dy = Number(input.dy ?? 0), dx = Number(input.dx ?? 0);
+      if (!dy && !dx) return 'Error: scroll needs dy and/or dx (wheel clicks).';
+      if (num(input.x) && num(input.y)) {
+        const p = await point(input);           // scroll where the model is looking
+        await sc.send({ cmd: 'move', ...p });
+      }
+      await sc.send({ cmd: 'scroll', dy, dx });
+      return `Scrolled dy=${dy} dx=${dx}.`;
+    }
+
+    default:
+      return `Error: unknown computer action "${input.action}". `
+        + 'Use screenshot, accessibility_tree, click, double_click, right_click, move, drag, type, key, scroll or remember.';
+  }
+}
+
 async function screenshot(sc: Screen): Promise<ToolOutput> {
-  const out = path.join(os.tmpdir(), `aura-screen-${Date.now()}.png`);
-  const r = await sc.send({ cmd: 'capture', path: out, max_pixels: 1_100_000 });
-  if (!r.ok) return `Error: ${r.error ?? 'capture failed'}`;
+  const epoch = screenEpoch;
+  let frame = cachedFrame?.epoch === epoch ? cachedFrame : null;
+  if (!frame) {
+    const pending = prefetching?.epoch === epoch ? prefetching.promise : null;
+    if (pending) await pending;
+    frame = cachedFrame?.epoch === epoch ? cachedFrame : null;
+  }
+  if (!frame) frame = await captureFrame(sc, epoch, false);
+  if (!frame) throw new Error('capture produced no frame');
+  if (frame === cachedFrame) cachedFrame = null; // consume; the next request captures fresh state
+  return screenshotOutput(frame);
+}
 
-  lastCapture = {
-    sourceWidth: Number(r.source_width), sourceHeight: Number(r.source_height),
-    width: Number(r.width), height: Number(r.height),
-  };
-  const { readFileSync, rmSync } = await import('fs');
-  const b64 = readFileSync(String(r.path)).toString('base64');
-  // Each capture is a full-screen PNG the model has already received as base64;
-  // leaving it in tmp adds up over a long session.
-  rmSync(String(r.path), { force: true });
-
+function screenshotOutput(frame: CapturedFrame): ToolOutput {
+  lastCapture = frame.geometry;
   const lessons = formatLessonsBlock(geometryKey(lastCapture));
   return {
     text:
@@ -258,8 +316,69 @@ async function screenshot(sc: Screen): Promise<ToolOutput> {
       + `(screen is ${lastCapture.sourceWidth}x${lastCapture.sourceHeight}). `
       + 'Give x/y in the coordinates of THIS image; they are converted for you.'
       + lessons,
-    images: [`data:image/png;base64,${b64}`],
+    images: [`data:${frame.mime};base64,${frame.b64}`],
   };
+}
+
+/** Drop any cached or in-flight frame because an input action just changed the screen. */
+function invalidateScreen(): void {
+  screenEpoch++;
+  cachedFrame = null;
+}
+
+/** Start a background capture for what the screen looks like after an input
+ *  action. Failures are swallowed: a prefetch is opportunistic, and the next
+ *  explicit screenshot call reports any real capture error. */
+function prefetchScreen(sc: Screen): void {
+  if (sidecar !== sc || !sc.running) return;
+  const epoch = screenEpoch;
+  if (cachedFrame?.epoch === epoch || prefetching?.epoch === epoch) return;
+  let promise!: Promise<void>;
+  promise = captureFrame(sc, epoch, true)
+    .then(frame => {
+      if (frame && epoch === screenEpoch && sidecar === sc) cachedFrame = frame;
+    })
+    .catch(() => { /* reported by the next explicit screenshot if still broken */ })
+    .finally(() => {
+      if (prefetching?.promise === promise) prefetching = null;
+    });
+  prefetching = { epoch, promise };
+}
+
+async function captureFrame(sc: Screen, epoch: number, skipIfStale: boolean): Promise<CapturedFrame | null> {
+  // Serialise captures: SwaySession records the active output origin as part of
+  // a capture, so two overlapping grim runs could leave it pointing at the
+  // wrong monitor even though both were valid when they started.
+  let release!: () => void;
+  const previous = captureChain;
+  captureChain = new Promise<void>(resolve => { release = resolve; });
+  await previous;
+  try {
+    if (skipIfStale && epoch !== screenEpoch) return null;
+    const out = path.join(os.tmpdir(), `aura-screen-${Date.now()}-${++captureSeq}.jpg`);
+    const r = await sc.send({
+      cmd: 'capture', path: out, max_pixels: 1_100_000, format: 'jpeg', quality: 82,
+    });
+    if (!r.ok) throw new Error(String(r.error ?? 'capture failed'));
+    const { readFileSync, rmSync } = await import('fs');
+    try {
+      return {
+        epoch,
+        b64: readFileSync(String(r.path)).toString('base64'),
+        mime: typeof r.mime === 'string' ? r.mime : 'image/jpeg',
+        geometry: {
+          sourceWidth: Number(r.source_width), sourceHeight: Number(r.source_height),
+          width: Number(r.width), height: Number(r.height),
+        },
+      };
+    } finally {
+      // Each capture is a full-screen image the model has already received as
+      // base64; leaving it in tmp adds up over a long session.
+      rmSync(String(r.path), { force: true });
+    }
+  } finally {
+    release();
+  }
 }
 
 /**

@@ -30,6 +30,7 @@ const FIND_KEEP_CHARS = 500;
  * legitimately need to recall what was asked.
  */
 const NEVER_ELIDE_TOOLS = new Set(['spawn_task']);
+import { guardSkillInput } from '../tools/skills.js';
 
 function elideValue(key: string, value: unknown): unknown {
   if (typeof value === 'string') {
@@ -67,11 +68,11 @@ export function elideGoogleParts(parts: unknown): unknown {
   if (!Array.isArray(parts)) return parts;
   return parts.map((part) => {
     if (part !== null && typeof part === 'object' && 'functionCall' in (part as Record<string, unknown>)) {
-      const fc = (part as { functionCall?: { args?: unknown } }).functionCall;
+      const fc = (part as { functionCall?: { name?: string; args?: Record<string, unknown> } }).functionCall;
       if (!fc) return part;
       return {
         ...part,
-        functionCall: { ...fc, args: elideValue('input', fc.args) },
+        functionCall: { ...fc, args: elideValue('input', fc.args && guardSkillInput(fc.name ?? '', fc.args)) },
       };
     }
     return part;

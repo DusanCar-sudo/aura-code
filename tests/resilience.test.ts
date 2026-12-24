@@ -122,3 +122,11 @@ describe('ResilientProvider', () => {
     await expect(r.complete('s', [], [])).rejects.toThrow();
   });
 });
+
+it('limits Codex to one retry by default and respects explicit overrides', async () => {
+  const { createResilientProvider } = await import('../src/providers/resilient-factory.js');
+  for (const maxRetries of [undefined, 3]) {
+    const provider = createResilientProvider({ model: 'codex/gpt-6.2-astra' }, { maxRetries });
+    expect(provider).toMatchObject({ opts: { maxRetries: maxRetries ?? 2 } });
+  }
+});

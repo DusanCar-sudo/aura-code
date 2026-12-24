@@ -1,31 +1,21 @@
-/**
- * Project-local skills — `.agents/skills/<name>/SKILL.md` in the working repo.
- *
- * This is where `npx skills add <repo>` installs, and it is a different source
- * from the plugin skills in loader.ts (`~/.aura/plugins/<name>/skills/`). Until
- * now nothing read it: doctor/checks.ts validates the directory and reports how
- * many skills it holds, but no loader ever opened one, so a repo could pass
- * `aura doctor` with fifty skills the agent could not see.
- *
- * The important difference from loadPluginSkillsBlock is what gets into the
- * prompt. That one concatenates every skill *body* and gates the whole blob on
- * a web-keyword regex, which works only because two plugin skills is ~2 KB. A
- * `skills add` catalog is a different order of magnitude — the one in this repo
- * is 58 skills and 324 KB of bodies, roughly 80k tokens, so "paste everything
- * when the task looks relevant" degenerates into "paste nothing, ever".
- *
- * So this loads names and descriptions only — 13 KB for the same 58 skills —
- * and the prompt tells the agent to read_file the SKILL.md when one matches.
- * That is also what makes it "when needed": routing is a decision the model
- * makes against the catalog, not a regex we maintain by hand.
- */
-
+/** One metadata catalog across project, personal and imported Agent Skills.
+ * Discovery never puts Markdown bodies into the prompt. See specialization.ts
+ * for task routing and tools/skills.ts for explicit loading and persistence. */
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
+import { auraPath } from '../util/aura-home.js';
 import { parseFrontmatter } from './frontmatter.js';
+import { loadAllPlugins } from './loader.js';
+import { resolveInRoot } from '../safety/path-jail.js';
+import { redactSecrets } from '../record/store.js';
 
 /** One catalog entry. Deliberately no body — see the module comment. */
 export interface ProjectSkill {
+  source?: 'shared';
+  /** Store that supplied this entry. Missing for project-local skills. */
+  origin?: 'aura' | 'shared' | 'agents' | 'hermes' | 'plugin';
+  alwaysOn?: boolean;
   /** Directory name, or frontmatter `name:` when it sets one. */
   name: string;
   /** One-line summary the model routes on. Never empty (see loadProjectSkills). */
@@ -53,31 +43,86 @@ const MAX_DESCRIPTION = 200;
  * error: skills are an enhancement, and a broken one must not stop a task.
  */
 export function loadProjectSkills(projectRoot: string): ProjectSkill[] {
+  return scanSkills(SKILL_DIRS.map(dir => path.resolve(projectRoot, dir)), 0, projectRoot);
+}
+
+export function hermesSkillsDir(): string {
+  return path.join(process.env.HERMES_HOME?.trim() || path.join(os.homedir(), '.hermes'), 'skills');
+}
+
+/** Project wins, then Aura's own store, then read-only shared imports.
+ * AURA_SKILLS_DIR overrides imports, never the target for learned skills. */
+export function loadAvailableSkills(projectRoot: string): ProjectSkill[] {
+  const override = process.env.AURA_SKILLS_DIR?.trim();
+  const roots: [string, ProjectSkill['origin']][] = [[auraPath('skills'), 'aura']];
+  if (override) roots.push([override, 'shared']);
+  else roots.push([path.join(os.homedir(), '.agents/skills'), 'agents'], [hermesSkillsDir(), 'hermes']);
+  const skills = new Map<string, ProjectSkill>();
+  for (const skill of loadProjectSkills(projectRoot)) {
+    const key = skill.name.toLowerCase();
+    if (!skills.has(key)) skills.set(key, skill);
+  }
+  for (const [dir, origin] of roots) {
+    for (const skill of scanSkills([path.resolve(dir)], 2)) {
+      const key = skill.name.toLowerCase();
+      if (!skills.has(key)) skills.set(key, { ...skill, source: 'shared', origin });
+    }
+  }
+  return [...skills.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Best effort, not a substitute for keeping credentials out of procedures. */
+export function redactSkillSecrets(text: string): string {
+  return redactSecrets(text)
+    .replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/gi, '[redacted private key]')
+    .replace(/\b(?:bearer|basic)\s+[\w+/=.-]{6,}/gi, '[redacted authorization]')
+    .replace(/\b[\w-]*(?:api[_-]?key|password|passwd|secret|token)["']?\s*[:=]\s*["']?(?![$<\s"'])[^\s"',;]+/gi, '[redacted credential]')
+    .replace(/:\/\/[^\s/:@]+:[^\s@]+@/g, '://[redacted]@');
+}
+
+/** Never follow a SKILL.md link to an arbitrary file or block on a pipe.
+ * Discovery reads just a bounded prefix, not every installed procedure. */
+export function readSkillFile(file: string, headerOnly = false): string {
+  const real = fs.realpathSync(file);
+  const stat = fs.statSync(real);
+  if (path.basename(real) !== 'SKILL.md' || !stat.isFile() || stat.size > 512 * 1024) {
+    throw new Error('Not a regular SKILL.md within the size limit.');
+  }
+  if (!headerOnly) return fs.readFileSync(real, 'utf8');
+  const fd = fs.openSync(real, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(Math.min(stat.size, 8192));
+    return buf.toString('utf8', 0, fs.readSync(fd, buf));
+  } finally { fs.closeSync(fd); }
+}
+
+function scanSkills(dirs: string[], maxDepth: number, projectRoot?: string): ProjectSkill[] {
   const byRealPath = new Map<string, ProjectSkill>();
 
-  for (const rel of SKILL_DIRS) {
-    const dir = path.join(projectRoot, rel);
+  function scan(dir: string, depth: number): void {
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
-      continue;   // directory absent — the common case
+      return;
     }
 
     for (const entry of entries) {
       // withFileTypes reports a symlinked directory as a symlink, and the
       // .claude/skills layout is entirely symlinks, so both are accepted.
-      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      if (entry.name.startsWith('.') || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
 
       const skillFile = path.join(dir, entry.name, 'SKILL.md');
       let key: string;
       let raw: string;
       try {
         key = fs.realpathSync(skillFile);
+        if (projectRoot) resolveInRoot(projectRoot, key);
         if (byRealPath.has(key)) continue;
-        raw = fs.readFileSync(skillFile, 'utf8');
+        raw = readSkillFile(key, true);
       } catch {
-        continue;   // no SKILL.md behind this entry
+        if (depth < maxDepth) scan(path.join(dir, entry.name), depth + 1);
+        continue;
       }
 
       let description: string;
@@ -93,46 +138,42 @@ export function loadProjectSkills(projectRoot: string): ProjectSkill[] {
       // A skill with no description is unroutable: the model would have to
       // read the body to find out whether the body is worth reading. Listing
       // it would spend prompt budget to offer a coin flip.
-      if (!description) continue;
+      if (!description || !/^[\p{L}\p{N}_.-]{1,128}$/u.test(name) || redactSkillSecrets(name) !== name) continue;
 
       byRealPath.set(key, { name, description, path: skillFile });
     }
   }
 
-  return [...byRealPath.values()].sort((a, b) => a.name.localeCompare(b.name));
+  for (const dir of dirs) scan(dir, 0);
+  return [...byRealPath.values()].sort((first, second) => first.name.localeCompare(second.name));
 }
 
-/**
- * Render the catalog as a prompt block, or '' when there are no skills — the
- * caller concatenates it unconditionally, so an empty catalog must add nothing
- * rather than a heading with nothing under it.
- */
-export function formatSkillCatalog(skills: ProjectSkill[]): string {
-  if (skills.length === 0) return '';
-  // Hard cap: an oversized skills install (home directory with hundreds of
-  // Claude skills) once produced a ~38k-char catalog and blew small-model
-  // context windows on the first turn. Keep the largest budget any model
-  // should pay for routing; loadProjectSkills sorts by name, so the cut is
-  // deterministic — later skills just don't get routed.
-  const MAX_CATALOG_CHARS = 6000;
-  const rows: string[] = [];
-  let used = 0;
-  for (const s of skills) {
-    const row = `- ${s.name} — ${s.description}\n  ${s.path}`;
-    if (used + row.length > MAX_CATALOG_CHARS) break;
-    rows.push(row);
-    used += row.length;
+/** Plugins keep their own qualified names and CLI invocation. Their bodies
+ * must not be pasted into task history by the old web-keyword gate. */
+export function loadAgentSkills(projectRoot: string): ProjectSkill[] {
+  const skills = loadAvailableSkills(projectRoot);
+  for (const plugin of loadAllPlugins()) {
+    for (const skill of plugin.skills) {
+      const name = `${plugin.name}:${skill.name}`;
+      if (!/^[\w.-]{1,100}:[\w.-]{1,128}$/.test(name) || redactSkillSecrets(name) !== name) continue;
+      skills.push({
+        name, description: cleanDescription(skill.description) || 'Installed plugin procedure.',
+        source: 'shared', origin: 'plugin', alwaysOn: skill.alwaysOn,
+        path: path.join(skill.dir, 'SKILL.md'),
+      });
+    }
   }
-  return `\n\n## Available skills
-These are instruction sets installed in this project. Each line is a name, what
-it covers, and the file holding the instructions. The bodies are NOT included
-here — they total far more than this prompt can hold.
+  return skills;
+}
 
-When a task matches one of these, read_file its SKILL.md BEFORE starting work,
-and follow it. When none matches, ignore this section entirely; do not read a
-skill just because it exists, and never mention skills you did not use.
+export function skillRow(s: ProjectSkill): string {
+  return `- ${s.name} [${s.origin ?? 'project'}${s.alwaysOn ? ', always-on' : ''}] — ${s.description}`;
+}
 
-${rows}`;
+/** Short, provenance-labelled routing hints. No host paths or instructions. */
+export function formatSkillCatalog(skills: ProjectSkill[]): string {
+  if (!skills.length) return '';
+  return `\n\n## Available skills (metadata only)\n${skills.map(skillRow).join('\n').slice(0, 3000)}`;
 }
 
 /** First sentence of a description, collapsed to one line and capped. Returns
@@ -142,7 +183,7 @@ function cleanDescription(value: unknown): string {
   // Frontmatter descriptions are routinely wrapped across lines, and some are
   // block scalars whose value is the literal "|" (a nested structure the
   // parser skips) — those collapse to empty and get dropped by the caller.
-  const flat = value.replace(/\s+/g, ' ').trim().replace(/^\|$/, '');
+  const flat = redactSkillSecrets(value).replace(/\s+/g, ' ').trim().replace(/^\|$/, '');
   if (!flat) return '';
   if (flat.length <= MAX_DESCRIPTION) return flat;
 

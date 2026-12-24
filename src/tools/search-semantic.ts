@@ -1,5 +1,5 @@
 import { extractSemanticContext } from '../perception/semantic-search.js';
-import { resolveInRoot, PathJailError } from '../safety/path-jail.js';
+import { resolveToolPath, PathJailError } from '../safety/path-jail.js';
 
 export interface SearchSemanticInput {
   path: string;
@@ -9,7 +9,7 @@ export interface SearchSemanticInput {
 export function searchSemantic(input: SearchSemanticInput, cwd: string): string {
   let filePath: string;
   try {
-    filePath = resolveInRoot(cwd, input.path);
+    filePath = resolveToolPath(cwd, input.path);
   } catch (e) {
     if (e instanceof PathJailError) return `Error: ${e.message}`;
     throw e;

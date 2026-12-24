@@ -7,10 +7,10 @@
  * `store` with "Store must be set to false". Both are therefore fixed here
  * rather than configurable.
  *
- * Credential comes from the login stored by the Codex CLI (`~/.codex/auth.json`)
- * — see login-auth.ts. Nothing about an API key reaches this file.
+ * Uses Aura’s ChatGPT account pool, with the Codex CLI login as a legacy fallback.
  */
-import { resolveCodexLogin, resetLoginCache, type CodexLogin } from './login-auth.js';
+import { codexAccountLabels, coolDownCodexAccount, resolveCodexLogin, type CodexLogin } from './login-auth.js';
+import { pickLoginAccount } from './accounts.js';
 import { safeParseToolArgs } from '../util/json-repair.js';
 import { withIdleTimeout, streamIdleMs, isStreamStalled } from './stream-timeout.js';
 import { parseEffort } from './effort.js';
@@ -109,23 +109,35 @@ export class CodexProvider implements LLMProvider {
     history: HistoryMessage[],
     tools: ToolDefinition[],
   ): AsyncGenerator<StreamChunk> {
-    let delivered = 0;
-    try {
-      for await (const chunk of this.streamOnce(system, history, tools)) {
-        delivered++;
-        yield chunk;
+    let retriedStall = false;
+    const attempted = new Set<string>();
+    for (;;) {
+      let delivered = false;
+      try {
+        for await (const chunk of this.streamOnce(system, history, tools, attempted)) {
+          delivered = true;
+          yield chunk;
+        }
+        return;
+      } catch (err) {
+        if (delivered) throw err;
+        if (err instanceof CodexAccountStreamError) {
+          attempted.add(err.label);
+          const remaining = codexAccountLabels().filter(label => !attempted.has(label));
+          if (!pickLoginAccount('codex', remaining, false)) throw err;
+          continue;
+        }
+        if (retriedStall || !isStreamStalled(err)) throw err;
+        retriedStall = true;
       }
-      return;
-    } catch (err) {
-      if (!isStreamStalled(err) || delivered > 0) throw err;
     }
-    yield* this.streamOnce(system, history, tools);
   }
 
   private async *streamOnce(
     system: string,
     history: HistoryMessage[],
     tools: ToolDefinition[],
+    attempted: ReadonlySet<string>,
   ): AsyncGenerator<StreamChunk> {
     const controller = new AbortController();
     const external = this.abortSignal;
@@ -137,21 +149,12 @@ export class CodexProvider implements LLMProvider {
 
     const startedAt = Date.now();
     let res: Response;
+    let label: string | undefined;
     try {
-      res = await this.send(system, history, tools, controller.signal);
-      if (res.status === 401) {
-        // The stored token was revoked or rotated out from under us — one
-        // clean re-read of the login store, then exactly one retry.
-        resetLoginCache();
-        res = await this.send(system, history, tools, controller.signal);
-      }
+      ({ res, label } = await this.send(system, history, tools, controller.signal, attempted));
     } catch (err) {
       external?.removeEventListener('abort', onExternalAbort);
       throw err;
-    }
-    if (!res.ok) {
-      external?.removeEventListener('abort', onExternalAbort);
-      throw await httpError(res);
     }
     if (!res.body) {
       emptyStreamCleanup(external, onExternalAbort);
@@ -242,11 +245,20 @@ export class CodexProvider implements LLMProvider {
             const reason = response.incomplete_details?.reason ?? '';
             if (reason.includes('max_output_tokens')) stopReason = 'limit';
           }
-        } else if (type === 'response.failed') {
-          const message = payload.response?.error?.message
-            ?? payload.error?.message
-            ?? 'Codex response failed.';
-          throw statusError(500, `Codex: ${message}`);
+        } else if (type === 'response.failed' || type === 'error') {
+          const error = payload.response?.error ?? payload.error ?? payload;
+          const message = typeof error.message === 'string' ? error.message : 'Codex response failed.';
+          const code = String(error.code ?? error.type ?? payload.code ?? '').toLowerCase();
+          const status = Number(error.status ?? error.status_code ?? payload.status ?? payload.status_code) || (
+            /(?:usage_limit|rate_limit|quota)/.test(code) ? 429 :
+            /(?:invalid_token|token_invalidated|token_expired|expired_token|unauthorized)/.test(code) ? 401 : 500
+          );
+          if (label && [401, 402, 403, 429].includes(status)) {
+            const retryAt = resetTime(error) ?? resetTime(payload);
+            await coolDownCodexAccount(label, status, message, retryAt);
+            throw new CodexAccountStreamError(message, status, label);
+          }
+          throw statusError(status, `Codex: ${message}`);
         }
       }
       drained = true;
@@ -290,13 +302,52 @@ export class CodexProvider implements LLMProvider {
     history: HistoryMessage[],
     tools: ToolDefinition[],
     signal: AbortSignal,
+    attempted: ReadonlySet<string>,
+  ): Promise<{ res: Response; label?: string }> {
+    const labels = codexAccountLabels();
+    const candidates = labels.filter(label => !attempted.has(label));
+    let lastError: Error | undefined;
+    do {
+      const label = pickLoginAccount('codex', candidates, false);
+      if (labels.length && !label) {
+        throw lastError ?? statusError(429, 'All ChatGPT accounts are cooling down. Run `aura accounts` for status.');
+      }
+
+      const login = await resolveCodexLogin(label);
+      if (!login && !label) {
+        throw statusError(401, 'No usable ChatGPT login. Run `aura login chatgpt --account <label>`.');
+      }
+      let res = login ? await this.request(login, system, history, tools, signal) : undefined;
+      if (res?.status === 401 && login) {
+        signal.throwIfAborted();
+        const refreshed = await resolveCodexLogin(label, login.accessToken);
+        if (refreshed && (!label || refreshed.accessToken !== login.accessToken)) {
+          await res.body?.cancel();
+          res = await this.request(refreshed, system, history, tools, signal);
+        }
+      }
+      if (res?.ok) return { res, label };
+
+      const status = res?.status ?? 401;
+      const failure = res
+        ? await httpError(res)
+        : { error: statusError(401, 'ChatGPT login expired. Sign in again.'), retryAt: undefined };
+      if (!label || ![401, 402, 403, 429].includes(status)) throw failure.error;
+      signal.throwIfAborted();
+      await coolDownCodexAccount(label, status, failure.error.message, failure.retryAt);
+      lastError = failure.error;
+      candidates.splice(candidates.indexOf(label), 1);
+    } while (candidates.length);
+    throw lastError;
+  }
+
+  private request(
+    login: CodexLogin,
+    system: string,
+    history: HistoryMessage[],
+    tools: ToolDefinition[],
+    signal: AbortSignal,
   ): Promise<Response> {
-    const login = await resolveCodexLogin();
-    if (!login) {
-      throw statusError(401,
-        'No ChatGPT login found (~/.codex/auth.json missing). '
-        + 'Run `codex login` once, then retry.');
-    }
     return fetch(`${login.baseUrl}/responses`, {
       method: 'POST',
       headers: codexHeaders(login),
@@ -450,24 +501,45 @@ export async function* sseEvents(
 
 // ── Errors ───────────────────────────────────────────────────────────────────
 
+class CodexAccountStreamError extends Error {
+  constructor(message: string, readonly status: number, readonly label: string) {
+    super(`Codex: ${message}`);
+  }
+}
+
 function statusError(status: number, message: string): Error {
   const err = new Error(message) as Error & { status?: number };
   err.status = status;
   return err;
 }
 
-async function httpError(res: Response): Promise<Error> {
+function resetTime(error?: { resets_at?: number; resets_in_seconds?: number }): number | undefined {
+  if (typeof error?.resets_at === 'number') return error.resets_at;
+  if (typeof error?.resets_in_seconds === 'number') return Math.floor(Date.now() / 1000) + error.resets_in_seconds;
+  return undefined;
+}
+
+async function httpError(res: Response): Promise<{ error: Error; retryAt?: number }> {
   let detail = '';
+  const now = Math.floor(Date.now() / 1000);
+  const retryAfter = res.headers.get('retry-after');
+  let retryAt = retryAfter
+    ? (/^\d+$/.test(retryAfter) ? now + Number(retryAfter) : Math.ceil(Date.parse(retryAfter) / 1000))
+    : undefined;
   try {
     const text = await res.text();
     try {
-      const parsed = JSON.parse(text) as { error?: { message?: string } };
-      detail = parsed.error?.message ?? '';
+      const parsed = JSON.parse(text) as {
+        error?: { message?: string; resets_at?: number; resets_in_seconds?: number };
+      };
+      const err = parsed.error;
+      detail = err?.message ?? '';
+      retryAt = resetTime(err) ?? retryAt;
     } catch {
       detail = text.slice(0, 300);
     }
   } catch { /* body already consumed or unreadable */ }
-  return statusError(res.status, `Codex HTTP ${res.status}${detail ? ` — ${detail}` : ''}`);
+  return { error: statusError(res.status, `Codex HTTP ${res.status}${detail ? ` — ${detail}` : ''}`), retryAt };
 }
 
 function emptyStreamCleanup(external: AbortSignal | undefined, onAbort: () => void): void {

@@ -37,7 +37,7 @@ from gi.repository import Gio, GLib, Gst, Atspi  # noqa: E402
 from evdev import UInput, AbsInfo, ecodes as e    # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from screen_encode import encode_png  # noqa: E402
+from screen_encode import encode_png, encode_jpeg  # noqa: E402
 
 PORTAL = "org.freedesktop.portal.Desktop"
 PATH = "/org/freedesktop/portal/desktop"
@@ -475,10 +475,21 @@ def main():
 
                 elif cmd == "capture":
                     data, w, h = portal.frame()
-                    out = req.get("path") or "/tmp/aura-screen.png"
-                    tw, th, scale = encode_png(data, w, h, out, req.get("max_pixels", 1_100_000))
+                    fmt = str(req.get("format") or "png").lower()
+                    if fmt == "png":
+                        out = req.get("path") or "/tmp/aura-screen.png"
+                        tw, th, scale = encode_png(data, w, h, out, req.get("max_pixels", 1_100_000))
+                        mime = "image/png"
+                    elif fmt in ("jpeg", "jpg"):
+                        out = req.get("path") or "/tmp/aura-screen.jpg"
+                        tw, th, scale = encode_jpeg(data, w, h, out, req.get("max_pixels", 1_100_000),
+                                                    req.get("quality", 82))
+                        mime = "image/jpeg"
+                    else:
+                        raise RuntimeError(f"unsupported capture format: {fmt}")
                     reply({"ok": True, "path": out, "width": tw, "height": th,
-                           "source_width": w, "source_height": h, "scale": scale})
+                           "source_width": w, "source_height": h, "scale": scale,
+                           "mime": mime})
 
                 elif cmd == "accessibility_tree":
                     reply(accessibility_tree(req.get("max_depth", 8),

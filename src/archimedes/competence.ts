@@ -105,13 +105,32 @@ function safeEpisodes(episodes: Episode[]): Episode[] {
   );
 }
 
+/**
+ * An attempted episode is only evidence about the SMALL MODEL when the pipeline
+ * actually judged its answer. `abstain` (unparseable verifier reply) and
+ * `unreachable` (verifier call failed or timed out) say nothing about the model
+ * — the attempt was simply never adjudicated. Counting them as failures lets a
+ * flaky verifier endpoint drag good patterns below the competence gate, so they
+ * are excluded from competence math entirely: neither numerator nor denominator
+ * moves. `reject`, and episodes with no verdict at all (no usable output,
+ * deadline, error), remain genuine model failures.
+ */
+function isInconclusiveAttempt(e: Episode): boolean {
+  return (
+    !e.archimedesSucceeded &&
+    (e.verifierVerdict === 'abstain' || e.verifierVerdict === 'unreachable')
+  );
+}
+
 function buildLevelFromEpisodes(
   pattern: string,
   matched: Episode[],
 ): CompetenceLevel {
   const attempted = matched.filter(e => e.archimedesAttempted);
-  const successes = attempted.filter(e => e.archimedesSucceeded);
-  const attemptCount = attempted.length;
+  const inconclusive = attempted.filter(isInconclusiveAttempt);
+  const conclusive = attempted.filter(e => !isInconclusiveAttempt(e));
+  const successes = conclusive.filter(e => e.archimedesSucceeded);
+  const attemptCount = conclusive.length;
   const successRate = attemptCount === 0 ? 0 : successes.length / attemptCount;
   const examples = attempted
     .slice(-MAX_EXAMPLES)
@@ -124,6 +143,7 @@ function buildLevelFromEpisodes(
     taskPattern: pattern,
     successRate: clamp01(successRate),
     attemptCount,
+    ...(inconclusive.length > 0 ? { inconclusiveCount: inconclusive.length } : {}),
     lastUpdated: lastUpdated || Date.now(),
     examples,
   };
@@ -226,6 +246,9 @@ export function updateCompetence(
 ): CompetenceLevel[] {
   try {
     if (!episode?.archimedesAttempted) return Array.isArray(existing) ? [...existing] : [];
+    // Verifier abstain/unreachable: the answer was never judged — there is
+    // nothing to learn about the model, so the level stays untouched.
+    if (isInconclusiveAttempt(episode)) return Array.isArray(existing) ? [...existing] : [];
 
     const list = Array.isArray(existing) ? [...existing] : [];
     const pattern = derivePatternKey(episode.task ?? '', episode.taskCategory);
@@ -276,7 +299,7 @@ export function getCompetenceReport(
     const buckets = new Map<string, { successes: number; count: number }>();
 
     for (const ep of list) {
-      if (!ep.archimedesAttempted) continue;
+      if (!ep.archimedesAttempted || isInconclusiveAttempt(ep)) continue;
       const cat = ep.taskCategory ?? 'other';
       const b = buckets.get(cat) ?? { successes: 0, count: 0 };
       b.count += 1;
@@ -314,8 +337,10 @@ export function shouldFineTune(
   try {
     const threshold = Math.max(1, minFailures ?? DEFAULT_MIN_FAILURES);
     const list = safeEpisodes(episodes);
+    // Verifier outages are not model failures — they must not feed the
+    // fine-tune trigger.
     const failures = list.filter(
-      e => e.archimedesAttempted && !e.archimedesSucceeded,
+      e => e.archimedesAttempted && !e.archimedesSucceeded && !isInconclusiveAttempt(e),
     ).length;
     return failures >= threshold;
   } catch {

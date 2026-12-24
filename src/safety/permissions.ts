@@ -57,7 +57,7 @@ export class PermissionSystem {
   newTurn(): void { this.tainted = false; }
 
   noteToolUse(toolName: string): void {
-    if (['read_file', 'list_dir', 'search_code', 'run_shell', 'web_fetch', 'git_diff'].includes(toolName)) {
+    if (['read_file', 'list_dir', 'search_code', 'run_shell', 'web_fetch', 'git_diff', 'skills_list', 'skill_view'].includes(toolName)) {
       this.tainted = true;
     }
   }
@@ -73,7 +73,7 @@ export class PermissionSystem {
   check(toolName: string, input: Record<string, unknown>): PermissionResult {
     // Read-only mode: only allow read operations
     if (this.level === 'read-only') {
-      const readOnly = ['read_file', 'list_dir', 'search_code', 'git_status', 'git_diff'];
+      const readOnly = ['read_file', 'list_dir', 'search_code', 'git_status', 'git_diff', 'skills_list', 'skill_view'];
       if (!readOnly.includes(toolName)) {
         return { allowed: false, reason: `Tool '${toolName}' not allowed in read-only mode` };
       }
@@ -110,6 +110,9 @@ export class PermissionSystem {
       }
       return { allowed: true, needsConfirm: true };
     }
+
+    // Persistent procedures can influence work in other projects. Approve each change.
+    if (toolName === 'skill_manage') return { allowed: true, needsConfirm: true };
 
     // Normal mode: safe ops auto-approved, destructive need confirm
     if (toolName === 'web_fetch' && this.tainted && this.fetchCarriesData(input)) {

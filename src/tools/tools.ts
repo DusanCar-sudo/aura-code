@@ -5,14 +5,14 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { execSync, execFileSync } from 'child_process';
 import { IGNORE_PATTERNS } from '../config/defaults.js';
-import { resolveInRoot, PathJailError } from '../safety/path-jail.js';
+import { resolveToolPath, PathJailError } from '../safety/path-jail.js';
 import { rtkWrap } from '../util/rtk.js';
 
 export interface ListDirInput { path: string; recursive: boolean; depth: number }
 
 export function listDir(input: ListDirInput, cwd: string): string {
   let dirPath: string;
-  try { dirPath = resolveInRoot(cwd, input.path ?? '.'); }
+  try { dirPath = resolveToolPath(cwd, input.path ?? '.'); }
   catch (e) { if (e instanceof PathJailError) return `Error: ${e.message}`; throw e; }
   if (!fs.existsSync(dirPath)) return `Error: Directory not found: ${input.path}`;
 
@@ -92,7 +92,7 @@ const DEGENERATE_ADVICE =
 
 export function writeFile(input: WriteFileInput, cwd: string): string {
   let filePath: string;
-  try { filePath = resolveInRoot(cwd, input.path); }
+  try { filePath = resolveToolPath(cwd, input.path); }
   catch (e) { if (e instanceof PathJailError) return `Error: ${e.message}`; throw e; }
   const degenerate = detectDegenerate(input.content);
   if (degenerate) return `Error: corrupted write (${degenerate}). ${DEGENERATE_ADVICE}`;
@@ -119,7 +119,7 @@ export interface SearchCodeInput {
 
 export function searchCode(input: SearchCodeInput, cwd: string): string {
   let searchDir: string;
-  try { searchDir = resolveInRoot(cwd, input.path ?? '.'); }
+  try { searchDir = resolveToolPath(cwd, input.path ?? '.'); }
   catch (e) { if (e instanceof PathJailError) return `Error: ${e.message}`; throw e; }
 
   // Try ripgrep first (much faster), fall back to grep
@@ -195,7 +195,7 @@ function truncateOutput(output: string, isError: boolean): string {
 
 export function runShell(input: RunShellInput, projectCwd: string): string {
   let workDir: string;
-  try { workDir = input.cwd ? resolveInRoot(projectCwd, input.cwd) : projectCwd; }
+  try { workDir = input.cwd ? resolveToolPath(projectCwd, input.cwd) : projectCwd; }
   catch (e) { if (e instanceof PathJailError) return `Error: ${e.message}`; throw e; }
   const timeout = input.timeout ?? 30_000;
 

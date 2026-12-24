@@ -5,6 +5,7 @@ import * as os from 'os';
 import type { ToolDefinition } from '../providers/types.js';
 import { auraPath } from '../util/aura-home.js';
 import { run, hasCommand } from '../util/exec.js';
+import { resolveSendFrom, msmtpAccountFor, allowedSendAs } from './send-as.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Email — send and read emails (system mail or configured SMTP)
@@ -16,6 +17,7 @@ export interface EmailInput {
   subject?: string;
   body?: string;
   cc?: string;
+  from?: string;
   limit?: number;
 }
 
@@ -23,7 +25,9 @@ export const EMAIL_DEFINITION: ToolDefinition = {
   name: 'email',
   description:
     'Send and read emails. Uses system mail (sendmail/msmtp) or configured SMTP. ' +
-    'For reading, uses local mailbox. Configure ~/.msmtprc or ~/.aura/email.json for SMTP.',
+    'For reading, uses local mailbox. Configure ~/.msmtprc or ~/.aura/email.json for SMTP. ' +
+    'The `from` field picks which of Aura’s send-as addresses the mail leaves from ' +
+    '(e.g. aura@leanproiq.com); omit it for the default.',
   parameters: {
     type: 'object',
     properties: {
@@ -32,6 +36,7 @@ export const EMAIL_DEFINITION: ToolDefinition = {
       subject: { type: 'string', description: 'Email subject (for send)' },
       body:    { type: 'string', description: 'Email body (for send)' },
       cc:      { type: 'string', description: 'CC recipients (for send)' },
+      from:    { type: 'string', description: 'Send-as address (optional; e.g. aura@leanproiq.com). Omit for the default address.' },
       limit:   { type: 'number', description: 'Max emails to read (default: 10)' },
     },
     required: ['action'],
@@ -61,15 +66,26 @@ export function parseRecipients(to: string): string[] | null {
  * the command unquoted. Now the message is stdin and the addresses are
  * argv, each checked to be an address.
  */
-export function sendViaCommand(to: string, subject: string, body: string): string {
+export function sendViaCommand(to: string, subject: string, body: string, from?: string): string {
   const rcpts = parseRecipients(to);
   if (!rcpts) return `Error: not a valid recipient list: ${to}`;
   // a line break in a header would start a new header (hidden Bcc, etc.)
   if (/[\r\n]/.test(subject)) return 'Error: subject cannot contain line breaks';
-  const message = `To: ${rcpts.join(', ')}\nSubject: ${subject}\nContent-Type: text/plain; charset=UTF-8\n\n${body}`;
+  const fromHeader = from ? `From: ${from}\n` : '';
+  const message = `${fromHeader}To: ${rcpts.join(', ')}\nSubject: ${subject}\nContent-Type: text/plain; charset=UTF-8\n\n${body}`;
+
+  // A send-as address only takes effect when the mail program can send as it:
+  // msmtp needs the matching named account (-a). With no mapped account there
+  // is no way to send from that address, so say so once instead of quietly
+  // mailing from the default — a wrong sender is worse than an error here.
+  const msmtpAccount = msmtpAccountFor(from);
+  if (from && !msmtpAccount) {
+    return `Error: cannot send as ${from} via msmtp (no account for it in ~/.msmtprc). Send-as addresses with an account: ${allowedSendAs().join(', ')}`;
+  }
+  const msmtpArgs = msmtpAccount ? ['-a', msmtpAccount, '--', ...rcpts] : ['--', ...rcpts];
 
   const attempts: Array<[string, string[], string]> = [
-    ['msmtp', ['--', ...rcpts], message],
+    ['msmtp', msmtpArgs, message],
     ['sendmail', ['-t'], message],
     ['mail', ['-s', subject, '--', ...rcpts], body],
   ];
@@ -127,7 +143,12 @@ export async function emailTool(input: EmailInput): Promise<string> {
       if (!input.to) return 'Error: to is required for send';
       if (!input.subject) return 'Error: subject is required for send';
       if (!input.body) return 'Error: body is required for send';
-      return sendViaCommand(input.to, input.subject, input.body);
+      // No `from` means the configured default: the msmtp default account
+      // sends as before, unchanged. An explicit `from` must be one of the
+      // allowed send-as addresses and map to an msmtp account.
+      const resolved = resolveSendFrom(input.from, undefined);
+      if (resolved.error) return resolved.error;
+      return sendViaCommand(input.to, input.subject, input.body, resolved.from);
     }
 
     case 'read': {

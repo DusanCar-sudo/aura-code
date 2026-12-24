@@ -26,6 +26,7 @@ if (_fs.existsSync(_agentsEnv)) {
   }
 }
 import * as path from 'path';
+import { addToolDirectory } from '../safety/path-jail.js';
 import * as readline from 'readline';
 import * as fs from 'fs';
 import * as http from 'http';
@@ -135,7 +136,8 @@ import { isAuthError } from '../util/errors.js';
 import { ContextHealthTracker } from './context-health.js';
 import { setLadder, setMaxContextTokens, compactionThreshold } from '../agent/context-policy.js';
 import { getContextWindow } from '../providers/factory.js';
-import { loginWithGoogle, loginWithCodex, loginWithClaude, loginWithMeta, hasGoogleLogin, hasCodexLogin, hasClaudeOAuthLogin, hasMetaLogin } from '../providers/login-auth.js';
+import { loginWithGoogle, loginWithCodex, codexUsage, selectCodexAccount, removeCodexAccount, loginWithClaude, loginWithMeta, loginWithQwen, hasGoogleLogin, hasCodexLogin, hasClaudeOAuthLogin, hasMetaLogin, hasQwenLogin } from '../providers/login-auth.js';
+import { poolEnvNames, poolStatus, listLoginAccounts, loginAccountState, accountEmail } from '../providers/accounts.js';
 import { runTuner, type TunerIO } from './context-tuner.js';
 import { runDoctor, formatDoctorReport } from '../doctor/index.js';
 import { HELP_TEXT } from './help-data.js';
@@ -185,7 +187,7 @@ const catchSession: {
 // (aura "task" --verrify) would otherwise change the run's meaning unnoticed.
 const KNOWN_FLAGS = new Set([
   // declared to minimist below (kept in sync automatically by listing here)
-  'model', 'm', 'api-key', 'base-url', 'effort', 'mode', 'cwd', 'rate-limit-rpm', 'rate-limit-tpm',
+  'model', 'm', 'api-key', 'base-url', 'effort', 'mode', 'cwd', 'add-dir', 'rate-limit-rpm', 'rate-limit-tpm',
   'max-retries', 'max-verify-retries', 'max-turns', 'fallback', 'resume', 'chat-id', 'profile',
   'test-command', 'workflow', 'resume-workflow', 'workflow-name', 'apply-harness', 'blueprint', 'build', 'image',
   'help', 'h', 'version', 'v', 'auto', 'readonly', 'models', 'no-session', 'no-setup', 'reset-setup',
@@ -199,7 +201,7 @@ const KNOWN_FLAGS = new Set([
 ]);
 
 const argv = minimist(process.argv.slice(2), {
-  string:  ['model', 'm', 'api-key', 'base-url', 'effort', 'mode', 'cwd', 'rate-limit-rpm', 'rate-limit-tpm', 'max-retries', 'max-verify-retries', 'max-turns', 'fallback', 'resume', 'chat-id', 'profile', 'test-command', 'workflow', 'resume-workflow', 'workflow-name', 'apply-harness', 'blueprint', 'build', 'image'],
+  string:  ['model', 'm', 'api-key', 'base-url', 'effort', 'mode', 'cwd', 'add-dir', 'rate-limit-rpm', 'rate-limit-tpm', 'max-retries', 'max-verify-retries', 'max-turns', 'fallback', 'resume', 'chat-id', 'profile', 'test-command', 'workflow', 'resume-workflow', 'workflow-name', 'apply-harness', 'blueprint', 'build', 'image', 'account'],
   boolean: ['help', 'h', 'version', 'v', 'auto', 'readonly', 'models', 'no-session', 'no-setup', 'reset-setup', 'orchestrate', 'plan', 'architect', 'list-sessions', 'new-session', 'verify', 'analyze', 'workflows', 'propose-harness', 'blueprints', 'moa', 'doctor', 'gazelle', 'web', 'computer', 'sandboxed', 'allow-plugin-install', 'allow-api-keys', 'no-api-keys', 'verbose'],
   alias:   { m: 'model', h: 'help', v: 'version' },
   default: {
@@ -284,6 +286,10 @@ const gazelleMode = argv.gazelle === true
 // started a full session (and hung for a minute) instead of scanning anything.
 const doctorMode = argv.doctor === true || argv._[0] === 'doctor';
 const loginMode = argv._[0] === 'login';
+const accountsMode = argv._[0] === 'accounts';
+// `aura login qwen|claude --account leanproiq@gmail.com`: sign a second
+// Gmail subscription in alongside the default one (milodule3 + leanproiq).
+const loginAccount = typeof argv.account === 'string' && argv.account.trim() ? argv.account.trim() : undefined;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Help / version
@@ -393,10 +399,13 @@ if (loginMode) {
     if (!target || target === 'status') {
       console.log(CHROME('\n  Aura OAuth Login\n'));
       console.log(`  Google:  ${hasGoogleLogin() ? OK('signed in (~/.gemini/oauth_creds.json)') : WARN('not signed in')}`);
-      console.log(`  ChatGPT: ${hasCodexLogin() ? OK('signed in (~/.codex/auth.json)') : WARN('not signed in')}`);
+      console.log(`  ChatGPT: ${hasCodexLogin() ? OK('signed in') : WARN('not signed in')}`);
       console.log(`  Claude:  ${hasClaudeOAuthLogin() ? OK('signed in (~/.claude/.credentials.json)') : WARN('not signed in')}`);
       console.log(`  Meta:    ${hasMetaLogin() ? OK('signed in (~/.aura/meta-auth.json)') : WARN('not signed in')}`);
-      console.log(chalk.hex(TEXT_DIM_HEX)('\n  Usage: aura login google | aura login chatgpt | aura login claude | aura login meta\n'));
+      console.log(`  Qwen:    ${hasQwenLogin() ? OK('signed in (Qwen Code OAuth ~/.qwen/oauth_creds.json or ~/.aura/qwen-auth.json)') : WARN('not signed in')}`);
+      console.log(chalk.hex(TEXT_DIM_HEX)('\n  Usage: aura login google | aura login chatgpt | aura login claude | aura login meta | aura login qwen\n'));
+      console.log(chalk.hex(TEXT_DIM_HEX)('  Per-account: aura login chatgpt|qwen|claude --account <label>\n'));
+      console.log(chalk.hex(TEXT_DIM_HEX)('  Qwen uses your chat.qwen.ai Plus/Pro subscription — no API key needed.\n'));
       process.exit(0);
     }
     if (target === 'google' || target === 'gemini') {
@@ -405,13 +414,13 @@ if (loginMode) {
       process.exit(0);
     }
     if (target === 'chatgpt' || target === 'codex' || target === 'openai') {
-      const res = await loginWithCodex((msg) => console.log(CHROME(`\n  ${msg}\n`)));
+      const res = await loginWithCodex((msg) => console.log(CHROME(`\n  ${msg}\n`)), loginAccount);
       console.log(OK(`  ✓ Signed in to ChatGPT${res.accountId ? ` (account: ${res.accountId})` : ''}. You can now use codex/* models without an API key.\n`));
       process.exit(0);
     }
     if (target === 'claude' || target === 'anthropic') {
-      await loginWithClaude((msg) => console.log(CHROME(`\n  ${msg}\n`)));
-      console.log(OK(`  ✓ Signed in to Claude. You can now use claude-* models without an API key.\n`));
+      await loginWithClaude((msg) => console.log(CHROME(`\n  ${msg}\n`)), loginAccount);
+      console.log(OK(`  ✓ Signed in to Claude${loginAccount ? ` as ${loginAccount}` : ''}. You can now use claude-* / claude-oauth/* models without an API key.\n`));
       process.exit(0);
     }
     if (target === 'meta' || target === 'muse') {
@@ -419,12 +428,104 @@ if (loginMode) {
       console.log(OK(`  ✓ Signed in to Meta. You can now use meta-oauth/* Muse models without an API key.\n`));
       process.exit(0);
     }
-    console.error(ERR(`  Unknown login target "${target}". Use: aura login google | aura login chatgpt | aura login claude | aura login meta`));
+    if (target === 'qwen' || target === 'qwen-code' || target === 'qwen-oauth' || target === 'alibaba') {
+      await loginWithQwen((msg) => console.log(CHROME(`\n  ${msg}\n`)), loginAccount);
+      console.log(OK(`  ✓ Signed in to Qwen${loginAccount ? ` as ${loginAccount}` : ''}. You can now use qwen-oauth/* models with your chat.qwen.ai subscription.\n`));
+      process.exit(0);
+    }
+    console.error(ERR(`  Unknown login target "${target}". Use: aura login google | aura login chatgpt | aura login claude | aura login meta | aura login qwen`));
     process.exit(1);
   })().catch((e) => {
     console.error(ERR(`  Login failed: ${e instanceof Error ? e.message : String(e)}`));
     process.exit(1);
   });
+}
+
+if (accountsMode && argv._[1] === 'remove') {
+  const family = argv._[2];
+  const label = String(argv._[3] ?? '');
+  if (family !== 'codex' || !label) {
+    console.error('Usage: aura accounts remove codex <label>');
+    process.exit(1);
+  }
+  removeCodexAccount(label).then(
+    () => console.log('Removed ChatGPT account from Aura.'),
+    e => { console.error(e.code === 'ENOENT' ? 'ChatGPT account label not found.' : e.message); process.exitCode = 1; },
+  );
+} else if (accountsMode) {
+  (async () => {
+  if (argv._[1] === 'use') {
+    await selectCodexAccount(String(argv._[2] ?? ''));
+    console.log(OK('  Selected ChatGPT account ' + argv._[2]));
+    return;
+  }
+  console.log(CHROME('\n  Aura subscription accounts\n'));
+  console.log(chalk.hex(TEXT_DIM_HEX)('  API-key pools (~/.aura/key_pools.json — shared with Aura Harness):\n'));
+  const envs = poolEnvNames();
+  if (envs.length === 0) console.log(chalk.hex(TEXT_DIM_HEX)('    (none configured)\n'));
+  for (const env of envs) {
+    const slots = poolStatus(env);
+    if (slots.length === 0) continue;
+    console.log(`  ${env}`);
+    for (const s of slots) {
+      console.log(`    ${s.state === 'active' ? OK('●') : '○'} ${s.label}  ${s.masked}  ${s.state}`);
+    }
+  }
+  console.log(chalk.hex(TEXT_DIM_HEX)('\n  Login subscriptions (~/.aura/accounts/):\n'));
+  for (const family of ['qwen', 'claude', 'google', 'meta'] as const) {
+    const labels = listLoginAccounts(family);
+    if (labels.length === 0) continue;
+    console.log(`  ${family}`);
+    for (const label of labels) {
+      console.log(`    ${loginAccountState(family, label) === 'active' ? OK('●') : '○'} ${accountEmail(label) ?? label}  ${loginAccountState(family, label)}`);
+    }
+  }
+  const rows = await codexUsage();
+  const lines = rows.map(({ label, active, left, detail }) => {
+    const n = left === null ? 0 : Math.round(left / 10);
+    const bar = left === null ? 'Usage unavailable' : chalk.green('█'.repeat(n) + '░'.repeat(10 - n) + ' ' + left + '% left');
+    return '  ' + (active ? OK('●') : '○') + ' ' + label + '  ' + bar + '  ' + detail + '  ' + loginAccountState('codex', label);
+  });
+  if (rows.length && process.stdin.isTTY && process.stdout.isTTY && process.stdout.rows >= rows.length + 3) {
+    const input = process.stdin, out = process.stdout;
+    const wasRaw = input.isRaw;
+    let cursor = Math.max(0, rows.findIndex(r => r.active));
+    const draw = () => out.write('\x1b[H\x1b[2J  ChatGPT   Click or ↑ ↓ Enter · Esc to close\r\n' +
+      lines.map((line, i) => (i === cursor ? '›' : ' ') + line).join('\r\n'));
+    let choice: number | undefined;
+    try {
+      input.setRawMode(true);
+      out.write('\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1006h');
+      draw();
+      choice = await new Promise<number | undefined>(resolve => {
+        const onData = (data: Buffer) => {
+          const key = data.toString();
+          const click = /\x1b\[<0;\d+;(\d+)M/.exec(key);
+          if (click && rows[Number(click[1]) - 2]) cursor = Number(click[1]) - 2;
+          else if (key === '\x1b[A' || key === '\x1b[B') {
+            cursor = (cursor + (key.endsWith('A') ? -1 : 1) + rows.length) % rows.length;
+            draw();
+            return;
+          } else if (!['\r', '\n', '\x1b', '\x03', 'q'].includes(key)) return;
+          input.off('data', onData);
+          resolve(click || key === '\r' || key === '\n' ? cursor : undefined);
+        };
+        input.on('data', onData);
+      });
+    } finally {
+      input.setRawMode(wasRaw);
+      input.pause();
+      out.write('\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?1049l');
+    }
+    if (choice !== undefined) {
+      await selectCodexAccount(rows[choice].label);
+      console.log(OK('  Selected ChatGPT account ' + rows[choice].label));
+      return;
+    }
+  }
+  if (rows.length) console.log('  ChatGPT\n' + lines.join('\n'));
+  console.log(chalk.hex(TEXT_DIM_HEX)('\n  Sign in a second account: aura login chatgpt|qwen|claude --account <label>\n'));
+  })().then(() => process.exit(0), e => { console.error(e.message); process.exit(1); });
 }
 
 if (doctorMode) {
@@ -620,6 +721,11 @@ if (argv._.length === 0 && !argv.interactive && !doctorMode && !gazelleMode && p
 // ─────────────────────────────────────────────────────────────────────────────
 
 const cwd = argv.cwd ? path.resolve(argv.cwd) : process.cwd();
+for (const dir of [argv['add-dir']].flat()) {
+  if (dir === undefined) continue;
+  try { addToolDirectory(cwd, dir); }
+  catch { console.error('Invalid --add-dir directory:', dir); process.exit(2); }
+}
 const fileConfig = loadProjectConfig(cwd);
 
 // No TLS patching needed — the DigiCert root CA used by the MiMo endpoint
@@ -2356,6 +2462,7 @@ const FAMILY_TO_PROVIDER_ID: Record<string, string | undefined> = {
   huggingface: 'huggingface',
   kimi: 'kimi',
   qwen: 'qwen',
+  'qwen-oauth': 'qwen-oauth',
   lmstudio: 'lmstudio',
   minimax: 'minimax',
   stepfun: 'stepfun',
@@ -2583,14 +2690,16 @@ async function handleReplCommand(input: string, c: ReplCtx): Promise<ReplCommand
 
   if (input === ':login' || input === '/login'
       || input.startsWith(':login ') || input.startsWith('/login ')) {
-    const target = input.replace(/^[:/]login\s*/, '').trim().toLowerCase();
+    const loginArgs = minimist(input.replace(/^[:/]login\s*/, '').trim().split(/\s+/), { string: ['account'] });
+    const target = String(loginArgs._[0] ?? '').toLowerCase();
     if (!target || target === 'status') {
       console.log(CHROME('\n  Aura OAuth Login'));
       console.log(`  Google:  ${hasGoogleLogin() ? OK('signed in (~/.gemini/oauth_creds.json)') : WARN('not signed in')}`);
-      console.log(`  ChatGPT: ${hasCodexLogin() ? OK('signed in (~/.codex/auth.json)') : WARN('not signed in')}`);
+      console.log(`  ChatGPT: ${hasCodexLogin() ? OK('signed in') : WARN('not signed in')}`);
       console.log(`  Claude:  ${hasClaudeOAuthLogin() ? OK('signed in (~/.claude/.credentials.json)') : WARN('not signed in')}`);
       console.log(`  Meta:    ${hasMetaLogin() ? OK('signed in (~/.aura/meta-auth.json)') : WARN('not signed in')}`);
-      console.log(chalk.hex(TEXT_DIM_HEX)('  Run /login google, /login chatgpt, /login claude, or /login meta\n'));
+      console.log(`  Qwen:    ${hasQwenLogin() ? OK('signed in (chat.qwen.ai subscription)') : WARN('not signed in')}`);
+      console.log(chalk.hex(TEXT_DIM_HEX)('  Run /login google, /login chatgpt, /login claude, /login meta, or /login qwen\n'));
       return { handled: true };
     }
     const wasInputActive = inputActive;
@@ -2600,7 +2709,7 @@ async function handleReplCommand(input: string, c: ReplCtx): Promise<ReplCommand
         const res = await loginWithGoogle((msg) => console.log(CHROME(`\n  ${msg}\n`)));
         console.log(OK(`  ✓ Signed in to Google${res.projectId ? ` (project: ${res.projectId})` : ''}.`));
       } else if (target === 'chatgpt' || target === 'codex' || target === 'openai') {
-        const res = await loginWithCodex((msg) => console.log(CHROME(`\n  ${msg}\n`)));
+        const res = await loginWithCodex((msg) => console.log(CHROME(`\n  ${msg}\n`)), loginArgs.account);
         console.log(OK(`  ✓ Signed in to ChatGPT${res.accountId ? ` (account: ${res.accountId})` : ''}.`));
       } else if (target === 'claude' || target === 'anthropic') {
         await loginWithClaude((msg) => console.log(CHROME(`\n  ${msg}\n`)));
@@ -2608,8 +2717,11 @@ async function handleReplCommand(input: string, c: ReplCtx): Promise<ReplCommand
       } else if (target === 'meta' || target === 'muse') {
         await loginWithMeta((msg) => console.log(CHROME(`\n  ${msg}\n`)));
         console.log(OK(`  ✓ Signed in to Meta.`));
+      } else if (target === 'qwen' || target === 'qwen-code' || target === 'qwen-oauth' || target === 'alibaba') {
+        await loginWithQwen((msg) => console.log(CHROME(`\n  ${msg}\n`)));
+        console.log(OK(`  ✓ Signed in to Qwen (chat.qwen.ai subscription).`));
       } else {
-        console.log(ERR(`  ✗ Unknown login provider "${target}". Use /login google, /login chatgpt, /login claude, or /login meta.`));
+        console.log(ERR(`  ✗ Unknown login provider "${target}". Use /login google, /login chatgpt, /login claude, /login meta, or /login qwen.`));
       }
     } catch (e) {
       console.log(ERR(`  ✗ Login failed: ${e instanceof Error ? e.message : String(e)}`));
@@ -3119,6 +3231,7 @@ ${CHROME.bold('  aura')} ${chalk.hex(TEXT_DIM_HEX)("— Aura Code: model-agnosti
     --gazelle                Lean conversational mode: no tools, no project context
     --mode gazelle           Same as --gazelle (env: AURA_MODE=gazelle)
     --cwd <path>             Working directory (default: current)
+    --add-dir <path>         Allow file tools in another directory (repeatable)
     --models                 List all known model IDs
     --verbose                Show full tool calls, results, and uncondensed thoughts (default: compact)
     --no-session             Disable conversation history persistence
@@ -3237,8 +3350,8 @@ ${CHROME.bold('  aura')} ${chalk.hex(TEXT_DIM_HEX)("— Aura Code: model-agnosti
 // module (see repl-session-commands.ts) over importing this one.
 if (require.main !== module) {
   // imported, not executed — dispatch nothing
-} else if (loginMode || doctorMode) {
-  // login/doctor runs async above and exits on completion; don't start main().
+} else if (loginMode || doctorMode || accountsMode) {
+  // login/doctor/accounts run above and exit on completion; don't start main().
 } else if (argv._[0] === 'setup') {
   // `aura setup --web` is what the desktop installers launch as their final
   // step: a browser page beats dropping someone who just clicked through an

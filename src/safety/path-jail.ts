@@ -24,7 +24,7 @@ export class PathJailError extends Error {
  * the existing prefix is resolved to its real location before we compare,
  * while still allowing writes to paths that don't exist yet.
  */
-function realpathAllowingMissing(p: string): string {
+export function realpathAllowingMissing(p: string): string {
   let existing = path.resolve(p);
   const tail: string[] = [];
   while (!fs.existsSync(existing)) {
@@ -58,4 +58,29 @@ export function resolveInRoot(root: string, inputPath: string): string {
   if (escapes) throw new PathJailError(inputPath, realRoot);
 
   return candidate;
+}
+
+// CLI grants apply only to file tools for this project, never to plugin loading.
+let project = '';
+const extraDirs = new Set<string>();
+
+export function addToolDirectory(root: string, dir: string): void {
+  if (!dir || !fs.statSync(dir).isDirectory()) throw new Error('Expected a directory');
+  const next = fs.realpathSync(root);
+  if (next !== project) extraDirs.clear();
+  project = next;
+  extraDirs.add(fs.realpathSync(dir));
+}
+
+export function resolveToolPath(root: string, input: string): string {
+  try { return resolveInRoot(root, input); }
+  catch (error) {
+    if (!(error instanceof PathJailError) || realpathAllowingMissing(root) !== project) throw error;
+    const target = path.resolve(project, input);
+    for (const dir of extraDirs) {
+      try { return resolveInRoot(dir, target); }
+      catch (e) { if (!(e instanceof PathJailError)) throw e; }
+    }
+    throw error;
+  }
 }

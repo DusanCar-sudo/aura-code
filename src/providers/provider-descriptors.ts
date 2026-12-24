@@ -68,7 +68,7 @@ export interface ProviderDescriptor {
    * session, `nous` uses the Portal session, `google` uses the Gemini CLI
    * OAuth session (~/.gemini/oauth_creds.json). See login-auth.ts.
    */
-  loginAuth?: 'anthropic' | 'codex' | 'nous' | 'google' | 'meta';
+  loginAuth?: 'anthropic' | 'codex' | 'nous' | 'google' | 'meta' | 'qwen';
   /** Literal key for local backends that want a placeholder, not a secret. */
   staticApiKey?: string;
   transport: TransportClass;
@@ -181,6 +181,12 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     baseUrl: 'https://mkp-api.fptcloud.com/v1', baseUrlEnv: ['FPT_BASE_URL'],
   },
   {
+    family: 'ovhcloud', displayName: 'OVHcloud AI Endpoints',
+    prefixes: ['ovhcloud/'], apiKeyEnv: ['OVH_AI_ENDPOINTS_ACCESS_TOKEN'],
+    transport: 'openai-compatible',
+    baseUrl: 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1', baseUrlEnv: ['OVH_AI_ENDPOINTS_BASE_URL'],
+  },
+  {
     family: 'cloudflare', displayName: 'Cloudflare Workers AI',
     prefixes: ['cloudflare/', 'cf/'], apiKeyEnv: ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_API_KEY'],
     transport: 'openai-compatible',
@@ -205,6 +211,18 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     prefixes: ['kimi/'], apiKeyEnv: ['MOONSHOT_API_KEY', 'KIMI_API_KEY'],
     transport: 'openai-compatible',
     baseUrl: 'https://api.moonshot.ai/v1', baseUrlEnv: ['MOONSHOT_BASE_URL'],
+  },
+  {
+    // chat.qwen.ai Plus/Pro subscription via Qwen Code OAuth — no API key.
+    // Prefixes mirror Revka's `qwen-code` naming plus explicit subscription
+    // aliases. The OAuth token also works on the DashScope endpoints — point
+    // QWEN_OAUTH_BASE_URL there to use one.
+    family: 'qwen-oauth', displayName: 'Qwen Code (Subscription)',
+    prefixes: ['qwen-oauth/', 'qwen-sub/', 'qwen-code/'],
+    loginAuth: 'qwen',
+    transport: 'openai-compatible',
+    baseUrl: 'https://api.qwen.ai/compatible-mode/v1',
+    baseUrlEnv: ['QWEN_OAUTH_BASE_URL'],
   },
   {
     family: 'qwen', displayName: 'Qwen',

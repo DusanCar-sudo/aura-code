@@ -23,6 +23,17 @@ export interface ResilientOptions {
   onCircuitChange?: (provider: string, state: 'closed' | 'open' | 'half-open') => void;
   /** Surface rate-limit waits (acquire returned > 0ms). */
   onRateLimitWait?: (provider: string, waitMs: number) => void;
+  /**
+   * Quota/auth failure hook (multi-account failover): bench the failing
+   * subscription/key and rotate to the next healthy one. Return true when
+   * a *different* account is now active — the retry loop then rebuilds the
+   * inner provider (opts.rebuildInner) and retries immediately instead of
+   * surfacing errors like 402 Insufficient Balance, which withRetry would
+   * otherwise treat as permanent.
+   */
+  onQuotaFailure?: (error: ApiError) => Promise<boolean>;
+  /** Rebuild the inner provider after a rotation (re-resolves key/login). */
+  rebuildInner?: () => LLMProvider;
   /** Sleep function for testing. */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -36,7 +47,7 @@ export class ResilientProvider implements LLMProvider {
   readonly name: string;
   readonly model: string;
   readonly supportsTools: boolean;
-  private readonly inner: LLMProvider;
+  private inner: LLMProvider;
   private readonly rpmLimiter: RateLimiter;
   private readonly tpm: TpmTracker | null;
   private readonly breaker: CircuitBreaker;
@@ -68,10 +79,37 @@ export class ResilientProvider implements LLMProvider {
   /** Non-streaming completion. */
   async complete(system: string, history: HistoryMessage[], tools: ToolDefinition[]): Promise<LLMResponse> {
     return this.runResilient(async () => {
-      const result = await this.inner.complete(system, history, tools);
-      this.recordUsage(result.usage);
-      return result;
+      try {
+        const result = await this.inner.complete(system, history, tools);
+        this.recordUsage(result.usage);
+        return result;
+      } catch (e) {
+        throw (await this.maybeRotate(e)) ?? e;
+      }
     });
+  }
+
+  /**
+   * Bench the failing account and rebuild the inner provider on the next
+   * healthy subscription. Returns a retriable 429-shaped error when a
+   * rotation happened (so withRetry retries on the rebuilt inner instead
+   * of failing the call — 402/401 are not retriable), else undefined so
+   * the caller rethrows the original error untouched.
+   */
+  private async maybeRotate(e: unknown): Promise<ApiError | undefined> {
+    if (!this.opts.onQuotaFailure || !this.opts.rebuildInner) return undefined;
+    try {
+      const err = normaliseError(e, this.inner.name);
+      if (!(await this.opts.onQuotaFailure(err))) return undefined;
+      this.inner = this.opts.rebuildInner();
+      return new ApiError({
+        message: 'Switched to the next subscription account after a quota failure — retrying.',
+        status: 429,
+        retriable: true,
+        provider: err.provider,
+        cause: err,
+      });
+    } catch { return undefined; /* rotation bookkeeping must never mask the real error */ }
   }
 
   /**
@@ -83,7 +121,11 @@ export class ResilientProvider implements LLMProvider {
     // Collect chunks from the inner stream. Retry covers the call to obtain
     // the generator and any error before the first yield.
     const firstIterResult = await this.runResilient(async () => {
-      return await this.firstChunkOrThrow(this.inner.stream(system, history, tools));
+      try {
+        return await this.firstChunkOrThrow(this.inner.stream(system, history, tools));
+      } catch (e) {
+        throw (await this.maybeRotate(e)) ?? e;
+      }
     });
     // firstIterResult is either { firstChunk, generator } or a thrown error.
     // After we have the first chunk, any further iteration errors propagate to the caller.

@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as os from 'os';
 import type { ToolDefinition } from '../providers/types.js';
 import { auraPath } from '../util/aura-home.js';
+import { resolveSendFrom, defaultSendAs } from './send-as.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Gmail — read and write emails via Google Gmail API (raw HTTP)
@@ -13,6 +14,7 @@ export interface GmailInput {
   to?: string;
   subject?: string;
   body?: string;
+  from?: string;
   max_results?: number;
   message_id?: string;
   // setup
@@ -27,6 +29,8 @@ export const GMAIL_DEFINITION: ToolDefinition = {
   description:
     'Read and write emails via Gmail API. Uses OAuth from ~/.aura/google_token.json. ' +
     'Actions: list, read, send (require an existing token — use setup_status to check). ' +
+    'Send accepts a `from` field to pick which send-as address the mail leaves from ' +
+    '(e.g. aura@leanproiq.com); omit it for the default send-as address. ' +
     'setup (step 1: takes client_id + client_secret, returns a URL for the user to open and ' +
     'approve, never echoes secrets back). setup_finish (step 2: takes the "code" from the ' +
     'redirect URL, exchanges it for tokens, and saves them — never returns the token itself). ' +
@@ -38,6 +42,7 @@ export const GMAIL_DEFINITION: ToolDefinition = {
       to:            { type: 'string', description: 'Recipient email (for send)' },
       subject:       { type: 'string', description: 'Email subject (for send/read)' },
       body:          { type: 'string', description: 'Email body text (for send)' },
+      from:          { type: 'string', description: 'Send-as address (for send; e.g. aura@leanproiq.com). Omit for the default send-as address.' },
       max_results:   { type: 'number', description: 'Max results for list (default: 10)' },
       message_id:    { type: 'string', description: 'Gmail message ID to read (for read)' },
       client_id:     { type: 'string', description: 'Google OAuth client ID (for setup)' },
@@ -364,7 +369,34 @@ export async function gmailTool(input: GmailInput): Promise<string> {
         const contentType = isHtml ? 'text/html; charset=UTF-8' : 'text/plain; charset=UTF-8';
 
         const tokenData = loadToken();
-        const fromEmail = tokenData.email || 'milodule3@gmail.com';
+        // Default is the send-as address declared in ~/.aura/gmail-from.json
+        // (aura@leanproiq.com), falling back to the connected account when
+        // that file does not name one — never to something the account
+        // cannot send as. What the connected Gmail account may actually send
+        // as is one list (Settings → Accounts → "Send mail as"); an address
+        // outside it is rejected here with the account's real aliases, and
+        // the email tool (msmtp) is the path for the domain aliases.
+        // The connected account itself always counts as sendable, even
+        // though it is not one of the domain aliases above.
+        const resolved = resolveSendFrom(
+          input.from,
+          defaultSendAs() ?? (tokenData.email || 'milodule3@gmail.com'),
+          tokenData.email ? [tokenData.email] : [],
+        );
+        if (resolved.error) return resolved.error;
+        let sendAs: string[] = [];
+        try {
+          const data = (await gmailApi<{ sendAs?: Array<{ sendAsEmail?: string }> }>('/users/me/settings/sendAs')) as {
+            sendAs?: Array<{ sendAsEmail?: string }>;
+          };
+          sendAs = (data.sendAs ?? []).map((s) => (s.sendAsEmail ?? '').toLowerCase()).filter(Boolean);
+        } catch {
+          sendAs = [];
+        }
+        if (sendAs.length > 0 && !sendAs.includes(resolved.from!.toLowerCase())) {
+          return `Error: cannot send as ${resolved.from} via the Gmail API — this Gmail account (${tokenData.email || 'unknown'}) can only send as: ${sendAs.join(', ')}. Add ${resolved.from} under Gmail Settings → Accounts → "Send mail as", or send via the email tool (msmtp) which is configured for the leanproiq.com aliases.`;
+        }
+        const fromEmail = resolved.from!;
 
         const raw = Buffer.from(
           `From: ${fromEmail}\r\nTo: ${input.to}\r\nSubject: ${input.subject}\r\nMIME-Version: 1.0\r\nContent-Type: ${contentType}\r\n\r\n${input.body}`,

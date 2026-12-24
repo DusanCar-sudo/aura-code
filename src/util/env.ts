@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { refreshKeysFromStore } from '../setup/key-store.js';
+import { selectPoolKey } from '../providers/accounts.js';
 
 /**
  * Provider-agnostic env-var reader.
@@ -18,6 +19,13 @@ import { refreshKeysFromStore } from '../setup/key-store.js';
 export function getApiKey(canonical: string, ...aliases: string[]): string | undefined {
   // Pick up a key another session saved since startup (no-op outside the CLI).
   refreshKeysFromStore();
+  // Multi-account key pools (~/.aura/key_pools.json, shared with Aura
+  // Harness) outrank the flat env value: the pool tracks the currently
+  // healthy subscription (milodule3 / leanproiq) and rotates on quota
+  // failure, while keys.json/env only ever mirror the last active key.
+  // No pool configured for this var → undefined here and env wins below.
+  const pooled = selectPoolKey(canonical)?.key;
+  if (pooled) return pooled;
   const names = [canonical, canonical.toLowerCase(), ...aliases];
   for (const name of names) {
     const v = process.env[name];

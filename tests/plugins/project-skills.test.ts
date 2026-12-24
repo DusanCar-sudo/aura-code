@@ -1,10 +1,11 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
 import {
   loadProjectSkills,
+  loadAvailableSkills,
   formatSkillCatalog,
 } from '../../src/plugins/project-skills.js';
 
@@ -28,7 +29,19 @@ function writeSkill(dir: string, name: string, frontmatter: string, body = 'Do t
 }
 
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'aura-skills-')); });
-afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); });
+afterEach(() => {
+  vi.unstubAllEnvs();
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+it('shares the Harness catalog, including grouped skills, with project precedence', () => {
+  vi.stubEnv('AURA_HOME', path.join(root, 'aura'));
+  vi.stubEnv('AURA_SKILLS_DIR', path.join(root, 'shared'));
+  const local = writeSkill('.agents/skills', 'tdd', 'description: Local TDD.');
+  writeSkill('shared', 'tdd', 'description: Shared TDD.');
+  const shared = writeSkill('shared/design', 'typography', 'description: Type layout.');
+  expect(loadAvailableSkills(root).map(skill => skill.path)).toEqual([local, shared]);
+});
 
 describe('loadProjectSkills', () => {
   it('returns nothing when no skills directory exists', () => {
@@ -110,19 +123,12 @@ describe('formatSkillCatalog', () => {
     expect(formatSkillCatalog([])).toBe('');
   });
 
-  it('lists each skill with its description and path, and no body', () => {
+  it('lists names, sources and descriptions, leaving paths and bodies for skill_view', () => {
     writeSkill('.agents/skills', 'tdd', 'description: Test-driven development.',
       'SECRET_BODY_MARKER — the full instructions.');
     const block = formatSkillCatalog(loadProjectSkills(root));
-    expect(block).toContain('tdd — Test-driven development.');
-    expect(block).toContain(path.join(root, '.agents/skills/tdd/SKILL.md'));
+    expect(block).toContain('tdd [project] — Test-driven development.');
+    expect(block).not.toContain(root);
     expect(block).not.toContain('SECRET_BODY_MARKER');
-  });
-
-  it('tells the agent to read the SKILL.md before working, and not otherwise', () => {
-    writeSkill('.agents/skills', 'tdd', 'description: Test-driven development.');
-    const block = formatSkillCatalog(loadProjectSkills(root));
-    expect(block).toMatch(/read_file its SKILL\.md BEFORE starting work/);
-    expect(block).toMatch(/do not read a\s+skill just because it exists/);
   });
 });

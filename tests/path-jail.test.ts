@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { resolveInRoot, PathJailError } from '../src/safety/path-jail.js';
+import { addToolDirectory, resolveToolPath, resolveInRoot, PathJailError } from '../src/safety/path-jail.js';
 
 describe('resolveInRoot', () => {
   let root: string;
@@ -16,6 +16,13 @@ describe('resolveInRoot', () => {
     fs.writeFileSync(path.join(outside, 'secret.txt'), 'top secret');
   });
   afterEach(() => fs.rmSync(path.dirname(root), { recursive: true, force: true }));
+  it("scopes extra file directories to this project and rejects symlink escapes", () => {
+    addToolDirectory(root, outside);
+    expect(resolveToolPath(root, "../outside/new")).toBe(path.join(outside, "new"));
+    expect(() => resolveInRoot(root, outside)).toThrow(PathJailError);
+    fs.symlinkSync(path.dirname(root), path.join(outside, "escape"));
+    expect(() => resolveToolPath(root, path.join(outside, "escape", "new"))).toThrow(PathJailError);
+  });
 
   it('resolves a relative path inside the root', () => {
     const p = resolveInRoot(root, 'src/index.ts');

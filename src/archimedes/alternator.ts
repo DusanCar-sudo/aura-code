@@ -33,7 +33,7 @@ import {
 // Mutating tools (edit_file, write_file, run_shell) are already blocked by the
 // PermissionSystem, but stripping them from the schema saves schema tokens on
 // every one of Archimedes's turns without touching the large-model escalation.
-const ARCHIMEDES_TOOLS = ['read_file', 'list_dir', 'search_code', 'search_semantic'];
+const ARCHIMEDES_TOOLS = ['read_file', 'list_dir', 'search_code', 'search_semantic', 'skills_list', 'skill_view'];
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Options
@@ -359,11 +359,25 @@ export function parseVerifierReply(raw: string): { verdict: VerifierVerdict; rea
   return { verdict: 'abstain', reason: text ? `unparseable verifier reply: ${text.slice(0, 120)}` : 'empty verifier reply' };
 }
 
+/** Options for a single verifier call. */
+export interface VerifyAnswerOptions {
+  /**
+   * Wall-clock budget for the verifier call, in ms. A hung verifier must not
+   * hang the run: the call is raced against this deadline and the provider is
+   * aborted when it exposes an `abortSignal`. Defaults to 60 000 ms.
+   */
+  timeoutMs?: number;
+}
+
+/** Default per-call verifier budget (see ArchimedesConfig.verifierTimeoutMs). */
+const DEFAULT_VERIFIER_TIMEOUT_MS = 60_000;
+
 export async function verifyArchimedesAnswer(
   task: string,
   answer: string,
   history: HistoryMessage[],
   verifierProvider: LLMProvider,
+  options: VerifyAnswerOptions = {},
 ): Promise<ArchimedesVerification> {
   const toolSummary = summarizeToolActivity(history, answer);
   const mode = taskMode(task);
@@ -426,15 +440,40 @@ export async function verifyArchimedesAnswer(
     `Reply with exactly one line: either "VALID" or "INVALID: <short reason, specify which part failed>".`,
   ].join('\n');
 
+  const systemMsg = mode === 'retrieval'
+    ? 'You are a strict factual verifier. Check the answer against tool evidence for contradictions and fabrications. Reply with exactly one line.'
+    : 'You are a strict verifier for a design task. Factual claims about current state must match tool evidence (Part 1), but novel proposals are judged on coherence and relevance (Part 2). Reply with exactly one line.';
+
+  // The verifier is an independent dependency — a hung call must not hang the
+  // run. The Archimedes deadline only wraps the small model's loop, so this
+  // call needs its own budget. Two mechanisms, because LLMProvider does not
+  // guarantee cancellability: abort the provider when it exposes an
+  // `abortSignal` (OpenAI-compatible providers do), AND race the call against
+  // the deadline so non-aborting providers still return. A timeout is
+  // 'unreachable' — the fail-safe lattice escalates, never silent trust.
+  const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_VERIFIER_TIMEOUT_MS);
+  const controller = new AbortController();
+  let timedOut = false;
+  let deadlineReject: ((e: Error) => void) | undefined;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { controller.abort(); } catch { /* already aborted */ }
+    deadlineReject?.(new Error(`verifier timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  const providerWithSignal = verifierProvider as { abortSignal?: AbortSignal };
+  const hadSignal = !!verifierProvider && 'abortSignal' in (verifierProvider as object);
+  const priorSignal = providerWithSignal.abortSignal;
+  if (hadSignal) providerWithSignal.abortSignal = controller.signal;
+
   try {
-    const systemMsg = mode === 'retrieval'
-      ? 'You are a strict factual verifier. Check the answer against tool evidence for contradictions and fabrications. Reply with exactly one line.'
-      : 'You are a strict verifier for a design task. Factual claims about current state must match tool evidence (Part 1), but novel proposals are judged on coherence and relevance (Part 2). Reply with exactly one line.';
-    const response = await verifierProvider.complete(
-      systemMsg,
-      [{ role: 'user', content: prompt }],
-      [],
-    );
+    const response = await Promise.race([
+      verifierProvider.complete(
+        systemMsg,
+        [{ role: 'user', content: prompt }],
+        [],
+      ),
+      new Promise<never>((_, reject) => { deadlineReject = reject; }),
+    ]);
     const text = response.text.trim();
     // Same token source the live session uses: provider-reported usage when
     // present, else the session's own estimator (countText) — never a new one.
@@ -446,7 +485,14 @@ export async function verifyArchimedesAnswer(
         };
     return { ...parseVerifierReply(text), usage };
   } catch (e) {
-    return { verdict: 'unreachable', reason: '', error: String(e) };
+    return {
+      verdict: 'unreachable',
+      reason: '',
+      error: timedOut ? `verifier timed out after ${timeoutMs}ms` : String(e),
+    };
+  } finally {
+    clearTimeout(timer);
+    if (hadSignal) providerWithSignal.abortSignal = priorSignal;
   }
 }
 
@@ -728,6 +774,7 @@ export class ArchimedesAlternator {
                 archimedesOutput!,
                 loopResult.history,
                 verifierProvider,
+                { timeoutMs: archimedesConfig.verifierTimeoutMs },
               );
               noteVerification(verification);
               verifierVerdict = verification.verdict;
@@ -847,6 +894,7 @@ export class ArchimedesAlternator {
               largeModelOutput!,
               loopResult.history,
               verifierProvider,
+              { timeoutMs: archimedesConfig.verifierTimeoutMs },
             );
             noteVerification(largeModelVerification);
 
@@ -923,6 +971,7 @@ export class ArchimedesAlternator {
                       councilAnswer,
                       loopResult.history, // original tool evidence is the ground truth
                       verifierProvider,
+                      { timeoutMs: archimedesConfig.verifierTimeoutMs },
                     );
                     noteVerification(councilVerification);
 

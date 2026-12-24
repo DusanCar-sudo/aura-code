@@ -130,6 +130,23 @@ redo the authorization step with `prompt=consent` still in the URL.
 Set `email` in the saved file to your real Gmail address — `gmail-tool.ts` uses it as
 the `From:` header when sending.
 
+## Send-as addresses (`aura@leanproiq.com`)
+
+Both mail tools accept a `from` field. The sendable addresses are declared in
+`~/.aura/gmail-from.json` (`from` is the default; `aliases` is the full list), and
+matched to msmtp accounts in `src/tools/send-as.ts` — keep that map in step with
+`~/.msmtprc` when an alias changes.
+
+- The `email` tool sends through `~/.msmtprc` and handles all the domain aliases
+  today: `aura@leanproiq.com` goes as the `leanproiq-aura` account, etc. Ask Aura
+  to "send this as aura@leanproiq.com" and it passes `from: "aura@leanproiq.com"`.
+- The `gmail` tool sends through the Gmail API, which only allows addresses the
+  connected account lists under Settings → Accounts → "Send mail as". Today the
+  connected account is `leanproiq@gmail.com`, which can only send as
+  `leanproiq@gmail.com`, so a Gmail API send as `aura@leanproiq.com` is refused
+  with that list. To enable it there, add `aura@leanproiq.com` under "Send mail as"
+  in that account's Gmail settings once — after that, both tools can send as it.
+
 ## Using it
 
 Once the token file exists, just ask Aura naturally — it has the `gmail` tool
@@ -145,7 +162,7 @@ Or, if you're scripting/debugging the tool directly, its three actions are:
 |---|---|---|
 | `list` | — (optional: `subject`, `max_results`) | Lists recent emails, optionally filtered by subject |
 | `read` | `message_id` | Returns From/To/Subject/Date + plain-text body of one message |
-| `send` | `to`, `subject`, `body` | Sends an email (auto-detects HTML vs. plain text body) |
+| `send` | `to`, `subject`, `body` (optional `from`) | Sends an email from the chosen send-as address (auto-detects HTML vs. plain text body) |
 
 ## Token expiry & refresh
 
