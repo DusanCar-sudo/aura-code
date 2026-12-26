@@ -51,6 +51,7 @@ import { EFFORT_LEVELS, parseEffort, clampEffort, wasClamped, type EffortLevel }
 void refreshLiveModels().catch(() => {}); // fire-and-forget at module load — see comment history for why this isn't awaited
 import { createLogger } from '../util/logger.js';
 import { printHelp } from "./print-help.js";
+import { printUsageFooter, speakSummary } from "./task-output.js";
 const cliLog = createLogger('cli');
 process.on('unhandledRejection', (reason) => {
   cliLog.error('Unhandled promise rejection', { error: reason });
@@ -3153,40 +3154,7 @@ async function runOrchestratedTask(
   ));
 }
 
-function printUsageFooter(
-  display: ReturnType<typeof createTerminalDisplay>,
-  usage: { inputTokens: number; outputTokens: number },
-  costUsd: number,
-): void {
-  const total = usage.inputTokens + usage.outputTokens;
-  console.log(chalk.hex(FAINT_HEX)(
-    `  ↳ ${total.toLocaleString()} tokens (${usage.inputTokens.toLocaleString()} in / ${usage.outputTokens.toLocaleString()} out) · est. $${costUsd.toFixed(4)}`,
-  ));
-}
 
-/**
- * Read a task summary aloud (the "Aura talks back" half of the voice loop).
- * Best-effort: strips code/markdown, caps length so a long report doesn't
- * monologue, and never throws into the caller (a TTS/network failure must
- * not break a successful task).
- */
-async function speakSummary(text: string): Promise<void> {
-  if (!text || !text.trim()) return;
-  // Strip fenced code blocks, inline code, markdown markers, and collapse
-  // whitespace — TTS should read the prose, not backticks and hashes.
-  const spoken = text
-    .replace(/```[\s\S]*?```/g, ' (code omitted) ')
-    .replace(/`[^`]*`/g, '')
-    .replace(/[#*_>|]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 600);
-  if (!spoken) return;
-  try {
-    const { speakText } = await import('../tools/dictate.js');
-    await speakText(spoken);
-  } catch { /* speech is best-effort — never break the task on TTS failure */ }
-}
 
 
 // Only dispatch when run as the entry point, not when imported. Note this
