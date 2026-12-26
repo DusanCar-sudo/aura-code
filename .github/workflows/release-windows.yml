@@ -111,7 +111,7 @@ jobs:
           # nobody notices until they have three of them.
           if ($after -like "*$dir*") { throw 'uninstall left the PATH entry behind' }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: AuraCode-${{ steps.version.outputs.version }}-setup
           path: build/dist/AuraCode-*-setup.exe
