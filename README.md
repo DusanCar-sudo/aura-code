@@ -692,6 +692,38 @@ future failure modes that *do* exit — not a fix for a busy-looping process.
 
 ---
 
+## Development & Containers
+
+### Docker / Docker Compose
+
+```bash
+cp .env.example .env      # fill in the API keys you use
+docker compose build
+docker compose run --rm aura --interactive
+```
+
+A VS Code Dev Container is also included under [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) with Node 22, `poppler-utils`, and `imagemagick` pre-installed.
+
+### Quality checks & CI
+
+```bash
+npm run lint              # ESLint across src/, web/src/, tests/
+npm run format:check      # Prettier check
+npm run build             # TypeScript build + web studio bundle
+npm run test:coverage     # Vitest suite with coverage threshold
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs `npm audit --omit=dev --audit-level=high`, `npm run lint`, `npm run build`, and `npm run test:coverage` on Node 24, plus a Node 22 build check. Weekly dependency and Actions updates are managed via `.github/dependabot.yml`.
+
+### Structured logging
+
+Server and CLI error paths use the zero-dependency logger in [`src/util/logger.ts`](src/util/logger.ts):
+
+- `AURA_LOG_LEVEL` — `debug` | `info` | `warn` | `error` (default: `info`)
+- `AURA_LOG_FORMAT` — `json` | `text` (default: `json` when `NODE_ENV=production`, `text` otherwise)
+
+---
+
 ## Where this is going
 
 Persistent memory across projects, space and time — and the datasets that come
