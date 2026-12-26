@@ -26,6 +26,9 @@ import { loadProjectContext } from '../agent/context.js';
 import {
   refreshUpdateCacheInBackground, readUpdateCache, isUpdateAvailable, updateCheckEnabled,
 } from '../util/update-check.js';
+import { createLogger } from '../util/logger.js';
+
+const log = createLogger('server');
 import pkg from '../../package.json';
 import { runAgentLoop } from '../agent/loop.js';
 import { PermissionSystem } from '../safety/permissions.js';
@@ -356,7 +359,7 @@ export async function startServer(opts: ServeOptions): Promise<void> {
           } as Record<string, string>,
         });
       } catch (e) {
-        console.error('[Terminal PTY] Failed to spawn node-pty process:', e);
+        log.error('Failed to spawn node-pty process', { error: e });
       }
     }
 

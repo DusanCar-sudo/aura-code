@@ -433,7 +433,7 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
   {
     family: 'lmstudio', displayName: 'Local',
     prefixes: ['local/', 'lmstudio/'],
-    staticApiKey: 'lm-studio',
+    staticApiKey: process.env.LMSTUDIO_API_KEY || 'local',
     transport: 'openai-compatible',
     localBaseUrl: { env: 'LMSTUDIO_BASE_URL', fallback: 'http://127.0.0.1:1234/v1' },
     excludeFromReverseMap: true,

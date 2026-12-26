@@ -49,8 +49,10 @@ import { refreshLiveModels } from '../providers/live-models.js';
 import { EFFORT_LEVELS, parseEffort, clampEffort, wasClamped, type EffortLevel } from '../providers/effort.js';
 
 void refreshLiveModels().catch(() => {}); // fire-and-forget at module load — see comment history for why this isn't awaited
+import { createLogger } from '../util/logger.js';
+const cliLog = createLogger('cli');
 process.on('unhandledRejection', (reason) => {
-  console.error(ERR('  \u2717 Unhandled rejection: ' + String(reason)));
+  cliLog.error('Unhandled promise rejection', { error: reason });
 });
 import { createResilientProvider } from '../providers/resilient-factory.js';
 import { envMaxTokens } from '../providers/openai-compatible.js';

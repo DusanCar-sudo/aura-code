@@ -95,13 +95,15 @@ export function resolveEndpoint(config: Partial<ArchimedesConfig>): ArchimedesEn
   const backend =
     config.backend ?? splitBackendPrefix(config.modelName ?? '').backend ?? 'ollama';
 
+const LOCAL_LMSTUDIO_PLACEHOLDER = process.env.LMSTUDIO_API_KEY || 'local';
+
   if (backend === 'lmstudio') {
     return {
       backend,
       baseUrl: normalizeV1(
         config.lmstudioBaseUrl || process.env.LMSTUDIO_BASE_URL || DEFAULT_LMSTUDIO_BASE_URL,
       ),
-      apiKey: 'lm-studio',
+      apiKey: LOCAL_LMSTUDIO_PLACEHOLDER,
       label: 'LM Studio',
     };
   }
@@ -196,7 +198,8 @@ export async function listOllamaModels(baseUrl: string): Promise<LocalModel[]> {
  * every entry has to be taken at face value. Never throws.
  */
 export async function listLMStudioModels(baseUrl: string): Promise<LocalModel[]> {
-  const native = await getJson(`${apiRoot(baseUrl)}/api/v0/models`, 'lm-studio') as
+  const token = process.env.LMSTUDIO_API_KEY || 'local';
+  const native = await getJson(`${apiRoot(baseUrl)}/api/v0/models`, token) as
     | {
         data?: {
           id?: string;
@@ -222,7 +225,7 @@ export async function listLMStudioModels(baseUrl: string): Promise<LocalModel[]>
       }));
   }
 
-  const openai = await getJson(`${normalizeV1(baseUrl)}/models`, 'lm-studio') as
+  const openai = await getJson(`${normalizeV1(baseUrl)}/models`, token) as
     | { data?: { id?: string }[] }
     | undefined;
   if (!openai || !Array.isArray(openai.data)) return [];

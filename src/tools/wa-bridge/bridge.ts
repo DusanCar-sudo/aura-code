@@ -44,8 +44,10 @@ function clearBridgeFile(): void {
   try { fs.unlinkSync(BRIDGE_FILE); } catch { /* already gone */ }
 }
 
-// Baileys is ESM-only and heavy; load it lazily so `status` stays instant.
-type Baileys = typeof import('@whiskeysockets/baileys');
+// Baileys is ESM-only and optional; load it lazily so `status` stays instant
+// and builds succeed when the optional package is not installed.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Baileys = any;
 
 interface SendResult {
   ok: boolean;
@@ -163,9 +165,11 @@ async function main(): Promise<void> {
     return;
   }
 
-  const b = (await import('@whiskeysockets/baileys')) as Baileys;
+  const baileysPkg = '@whiskeysockets/baileys';
+  const b = (await import(baileysPkg)) as Baileys;
   const { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion, downloadMediaMessage } = b;
-  const qrcode = (await import('qrcode-terminal')).default;
+  const qrcodePkg = 'qrcode-terminal';
+  const qrcode = (await import(qrcodePkg)).default;
 
   fs.mkdirSync(SESSION_DIR, { recursive: true });
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
@@ -190,7 +194,7 @@ async function main(): Promise<void> {
 
     // Spool every incoming text or voice note into the local inbox so a
     // consumer (concierge daemon) can pick it up via GET /messages.
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    sock.ev.on('messages.upsert', async ({ messages, type }: { messages: any[]; type: string }) => {
       if (type !== 'notify') return; // ignore history/sends of our own
       for (const m of messages) {
         if (!m.message || m.key.fromMe) continue;
@@ -229,7 +233,7 @@ async function main(): Promise<void> {
       }
     });
 
-    sock.ev.on('connection.update', (u) => {
+    sock.ev.on('connection.update', (u: any) => {
       const { connection, lastDisconnect, qr } = u;
 
       if (qr) {

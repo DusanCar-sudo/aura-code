@@ -1,0 +1,18 @@
+services:
+  aura:
+    build: .
+    image: aura-code:local
+    working_dir: /workspace
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      AURA_HOME: /home/node/.aura
+    volumes:
+      - .:/workspace
+      - aura-home:/home/node/.aura
+    stdin_open: true
+    tty: true
+
+volumes:
+  aura-home:
