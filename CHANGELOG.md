@@ -1,3 +1,17 @@
+## [0.24.0] — 2026-12-31
+
+### Added
+
+- **Telegram tap-button menus & full slash command list** (`src/tools/telegram-menus.ts`): registers all 23 slash commands via Telegram `setMyCommands` and provides a zero-typing `/menu` control dashboard, 3-step `/model` picker (Provider → Model → **Approve & Switch** confirmation button), `/effort` reply-speed picker, `/computer` desktop control menu, approval mode toggle, and new-chat confirmation — designed for non-technical users.
+- **Continuous Telegram typing animation** (`src/tools/telegram-typing.ts`): ref-counted, race-free `sendChatAction` heartbeat every 4s from message receipt through voice transcription, LLM thinking, and multi-step tools until right before the final reply (with intermediate-message re-pulsing and manual-approval pause/resume).
+- **Optimized full-computer access over Telegram** (`src/tools/telegram-computer.ts`): native async `run` (with `AbortSignal` process-group cleanup), `read_file` (with PDF extraction and `~`/absolute paths), `edit_file`, `write_file`, `list_dir`, async ripgrep `search_code`, `send`, Brave/Tavily `search`, plus relevance-gated `computer` desktop GUI control (`/screen`, `/computer`), `image_read` (vision + auto-downscale + async OCR), `web_fetch`, `cam`, Wayland-aware `clipboard`, and `notify`. Supports incoming Telegram photos & documents, parallel read-only / sequential mutating multi-call batching, and up to 12 steps per turn.
+
+### Fixed
+
+- **Telegram 0–30s reply stalls**: split `https.Agent` into a dedicated `pollAgent` (`maxSockets: 1`, `limit: 100`) for `getUpdates` and a 16-socket `apiAgent` for all outgoing messages, callbacks, and typing indicators, eliminating head-of-line blocking behind long-polling.
+- **Inverted Telegram approval gate**: fixed `PER_COMMAND_APPROVAL` check (`shouldRequireApproval`) so allowlisted chats default to auto-approve as intended, and accepted `/approve all` / `/approve_all` / `/manual_approve` variants.
+- **Non-blocking Telegram media & shell I/O**: replaced synchronous `execFileSync`/`run` calls in `curlTelegram`, `captureWebcam`, `sendVoice`, and `/find` with async execution; defaulted Telegram reasoning effort to `low` and made session writes non-blocking.
+
 ## [0.23.0] — 2026-12-03
 
 ### Added

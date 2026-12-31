@@ -7,12 +7,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import * as https from 'https';
-import { exec, execFileSync } from 'child_process';
-import { run } from '../util/exec.js';
+import { execFile, spawn } from 'child_process';
+import { promisify } from 'util';
 import { isSecretPath } from '../safety/secret-paths.js';
 import { createProvider, registerCustomProviders, getAllModels, isModelConfigured, LOCAL_ONLY_PROVIDERS } from '../providers/factory.js';
 import { loadProjectConfig, withGlobalProviders } from '../config/project-config.js';
-import { rtkWrap } from '../util/rtk.js';
 import { transcribeFile, synthesizeSpeech } from './dictate.js';
 import {
   normalizeAudioMode, shouldSendAudio, stripForSpeech, DEFAULT_AUDIO_MIN_CHARS,
@@ -21,19 +20,40 @@ import {
 import { textToSpeech, sendVoiceMessage } from './telegram-voice.js';
 import {
   parseAgentAction, stripDirectives, hasToolCallResidue, claimsDelivery,
-  toolCallToAction, formatExecResult, runTelegramSkill, TOOL_DEFINITIONS as ACTION_TOOLS,
-  isCatastrophic, isReadOnlyCommand,
+  formatExecResult, isCatastrophic, isReadOnlyCommand,
   type ParsedAction,
 } from './telegram-actions.js';
-import { guardSkillInput, SKILL_DEFINITIONS } from './skills.js';
+import { TypingController, type TelegramChatAction } from './telegram-typing.js';
+import {
+  BOT_MENU_COMMANDS,
+  buildMainMenuCard, buildAllCommandsCard, buildEffortMenuCard,
+  buildComputerMenuCard, buildApprovalMenuCard, buildNewChatConfirmCard,
+  createModelPickerState, renderProviderPickerCard, renderModelListCard, renderModelConfirmCard,
+  friendlyEffortName,
+  type TelegramMenuCard, type ModelPickerState,
+} from './telegram-menus.js';
+import {
+  shouldRequireApproval, selectTelegramTools, executeToolBatch,
+  execShellAsync, readFileComputer, listDirComputer, searchCodeComputer,
+  resolveComputerPath,
+} from './telegram-computer.js';
+import {
+  computerTool, setComputerUseEnabled, isComputerUseEnabled, closeComputer, computerState,
+} from './computer.js';
+import { checkComputerUseGate, COMPUTER_USE_ENV, isAcknowledged } from './screen/disclosure.js';
+import { sniffImage } from './image-read.js';
+import { elideToolCallArgs, pruneToolResultImages } from '../agent/tool-elision.js';
+import { parseEffort, EFFORT_LEVELS } from '../providers/effort.js';
 import { skillInstructions, skillGuidance, TASK_GUIDANCE_DELIMITER } from '../agent/task-guidance.js';
 import { getApiKey } from '../util/env.js';
 import pkg from '../../package.json';
 import { loadKeysIntoEnv } from '../setup/key-store.js';
 import { loadUnifiedMemory } from '../agent/unified-memory.js';
-import type { HistoryMessage, LLMProvider } from '../providers/types.js';
+import type { HistoryMessage, LLMProvider, ToolCall } from '../providers/types.js';
 import type { ChatSession } from '../agent/session-store.js';
 import { auraPath } from '../util/aura-home.js';
+
+const execFileAsync = promisify(execFile);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Config
@@ -51,6 +71,13 @@ interface TelegramConfig {
   allow_run?: boolean;
   /** Enable /cam (webcam snapshots over Telegram). Default off. */
   allow_cam?: boolean;
+  /** Enable GUI desktop control (`computer` tool + `/screen`). Defaults to on
+   *  for allowlisted bots when AURA_COMPUTER_USE=1 is set or explicitly true. */
+  allow_computer?: boolean;
+  /** Reasoning effort for Telegram chat: none | minimal | low (default) | medium | high | default. */
+  reasoning_effort?: string;
+  /** Max multi-step tool rounds per Telegram turn (default 12, max 25). */
+  max_steps?: number;
   /** Voice-note replies: 'off' | 'voice-only' | 'auto' (default) | 'always'.
    *  'auto' = text always, plus a voice note for voice-in messages and for
    *  substantial conversational replies (≥ audio_min_chars). */
@@ -85,7 +112,7 @@ function OFFSET_FILE(): string { return auraPath('telegram.offset'); }
 // open door means anyone who finds it controls the PC. If allowed_user_ids is
 // set, everyone else is silently refused.
 const ALLOWED_USER_IDS: string[] = (() => {
-  const raw = config.allowed_user_ids;
+  const raw = config.allowed_user_ids ?? process.env.TELEGRAM_BOT_ALLOWED_USER_IDS;
   if (!raw) return [];
   // The setup wizard saves "id1,id2" as one string; split it, or a second
   // id makes the whole list match nobody.
@@ -97,6 +124,22 @@ const ALLOWED_USER_IDS: string[] = (() => {
 // wants. (Free-text requests still go to the agent, under its permissions.)
 const ALLOW_RUN = config.allow_run === true;
 const ALLOW_CAM = config.allow_cam === true;
+
+// Desktop GUI computer control (`computer` tool + `/screen`): enabled for
+// allowlisted bots when explicitly turned on in telegram.json or when
+// AURA_COMPUTER_USE=1 is present in the environment (and not explicitly
+// disabled via `"allow_computer": false`). Never enabled for an unpaired bot.
+const ALLOW_COMPUTER_INITIAL = ALLOWED_USER_IDS.length > 0 && config.allow_computer !== false && (
+  config.allow_computer === true ||
+  /^(1|true|yes)$/i.test((process.env[COMPUTER_USE_ENV] ?? '').trim())
+);
+if (ALLOW_COMPUTER_INITIAL) {
+  if (config.allow_computer === true && !process.env[COMPUTER_USE_ENV] && isAcknowledged()) {
+    process.env[COMPUTER_USE_ENV] = '1';
+  }
+  setComputerUseEnabled(true);
+}
+let botUsername = '(resolving…)';
 
 // ── Audio replies: when to attach a voice note alongside the text reply ──────
 const AUDIO_MODE: AudioReplyMode = normalizeAudioMode(config.audio_replies);
@@ -127,23 +170,25 @@ function refusalFor(userId: string | number | undefined): string {
 const projectCfg = loadProjectConfig(process.cwd());
 registerCustomProviders(withGlobalProviders(projectCfg.providers));
 
-// Connection pooling is fine now that the single-instance lock (below) makes a
-// competing poller impossible. keepAlive:false was papering over 409 Conflict
-// ("terminated by other getUpdates request"), which is never a socket problem —
-// it means a SECOND PROCESS is polling the same token. Dropping the pool did
-// not and could not fix that; the lock does.
-const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 1 });
+// Two separate HTTPS pools: `pollAgent` (1 socket) serves ONLY `getUpdates`
+// long-polling, while `apiAgent` (16 sockets) serves sendMessage,
+// sendChatAction (typing), sendDocument, answerCallbackQuery, getFile, etc.
+// Sharing a single `maxSockets: 1` agent queued EVERY outgoing reply and
+// typing pulse behind the 30-second getUpdates long-poll — adding 0–30s of
+// artificial latency to every single message!
+const pollAgent = new https.Agent({ keepAlive: true, maxSockets: 1 });
+const apiAgent = new https.Agent({ keepAlive: true, maxSockets: 16 });
 
 // req.setTimeout is an INACTIVITY timer: it only fires when the socket sits
 // idle with no bytes flowing. A keep-alive socket killed silently mid-request
 // (NAT rebind, carrier path drop, Telegram 5xx stall) delivers no 'end', no
 // 'error' and no idle tick — so the promise never settles and the caller's
-// while-loop stops turning over. Observed 2026-11-05: heartbeat logged until
-// 10:35:49, socket then sat ESTABLISHED for 7h at 0% CPU, bot deaf and mute
-// while systemd reported "active (running)". A wall-clock deadline that
-// destroys the request guarantees the promise settles and the loop resumes.
-const INACTIVITY_TIMEOUT_MS = 35_000;
-const HARD_TIMEOUT_MS = 45_000;
+// while-loop stops turning over. A wall-clock deadline that destroys the
+// request guarantees the promise settles and the loop resumes.
+const POLL_INACTIVITY_TIMEOUT_MS = 35_000;
+const POLL_HARD_TIMEOUT_MS = 45_000;
+const API_INACTIVITY_TIMEOUT_MS = 15_000;
+const API_HARD_TIMEOUT_MS = 20_000;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Single-instance lock
@@ -210,6 +255,8 @@ function releaseLock(): void {
 process.on('exit', releaseLock);
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
   process.on(sig, () => {
+    typing.stopAll();
+    void closeComputer();
     releaseLock();
     process.exit(0);   // triggers 'exit' too; releaseLock is idempotent
   });
@@ -269,16 +316,22 @@ function persistWatermark(): void {
   if (watermark > 0) saveOffset(watermark);
 }
 
-function apiPost(method: string, body?: Record<string, unknown>): Promise<any> {
+function apiPost(
+  method: string,
+  body?: Record<string, unknown>,
+  opts?: { timeoutMs?: number },
+): Promise<any> {
   return new Promise((resolve, reject) => {
     const data = body ? JSON.stringify(body) : '';
+    const inactivityMs = opts?.timeoutMs ?? API_INACTIVITY_TIMEOUT_MS;
+    const hardMs = opts?.timeoutMs ? Math.max(opts.timeoutMs + 2_000, opts.timeoutMs) : API_HARD_TIMEOUT_MS;
     const options: https.RequestOptions = {
       hostname: 'api.telegram.org',
       port: 443,
       path: `/bot${TOKEN}/${method}`,
       method: 'POST',
       family: 4, // force IPv4 — IPv6 may not be routable
-      agent: httpsAgent,
+      agent: apiAgent,
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(data),
@@ -296,21 +349,21 @@ function apiPost(method: string, body?: Record<string, unknown>): Promise<any> {
           } else {
             resolve(parsed.result);
           }
-        } catch (e: any) {
+        } catch {
           reject(new Error(`Parse error: ${responseData.slice(0, 200)}`));
         }
       });
     });
 
     req.on('error', (e: any) => reject(new Error(`HTTPS error: ${e?.message || e?.code || JSON.stringify(e)}`)));
-    req.setTimeout(INACTIVITY_TIMEOUT_MS, () => {
+    req.setTimeout(inactivityMs, () => {
       req.destroy();
-      reject(new Error(`Request timeout (${INACTIVITY_TIMEOUT_MS / 1000}s idle)`));
+      reject(new Error(`Request timeout (${inactivityMs / 1000}s idle)`));
     });
     const postDeadline = setTimeout(() => {
       req.destroy();
-      reject(new Error(`Request timeout (hard deadline ${HARD_TIMEOUT_MS / 1000}s)`));
-    }, HARD_TIMEOUT_MS);
+      reject(new Error(`Request timeout (hard deadline ${hardMs / 1000}s)`));
+    }, hardMs);
     if (typeof postDeadline.unref === 'function') postDeadline.unref();
     req.on('close', () => clearTimeout(postDeadline));
 
@@ -319,16 +372,23 @@ function apiPost(method: string, body?: Record<string, unknown>): Promise<any> {
   });
 }
 
-function apiGet(method: string, params?: Record<string, string>): Promise<any> {
+function apiGet(
+  method: string,
+  params?: Record<string, string>,
+  opts?: { longPoll?: boolean },
+): Promise<any> {
   return new Promise((resolve, reject) => {
     const qs = params ? '?' + new URLSearchParams(params).toString() : '';
+    const longPoll = opts?.longPoll === true;
+    const inactivityMs = longPoll ? POLL_INACTIVITY_TIMEOUT_MS : API_INACTIVITY_TIMEOUT_MS;
+    const hardMs = longPoll ? POLL_HARD_TIMEOUT_MS : API_HARD_TIMEOUT_MS;
     const options: https.RequestOptions = {
       hostname: 'api.telegram.org',
       port: 443,
       path: `/bot${TOKEN}/${method}${qs}`,
       method: 'GET',
       family: 4, // force IPv4 — IPv6 may not be routable
-      agent: httpsAgent,
+      agent: longPoll ? pollAgent : apiAgent,
     };
 
     const req = https.request(options, (res) => {
@@ -342,21 +402,21 @@ function apiGet(method: string, params?: Record<string, string>): Promise<any> {
           } else {
             resolve(parsed.result);
           }
-        } catch (e: any) {
+        } catch {
           reject(new Error(`Parse error: ${responseData.slice(0, 200)}`));
         }
       });
     });
 
     req.on('error', (e: any) => reject(new Error(`HTTPS error: ${e?.message || e?.code || JSON.stringify(e)}`)));
-    req.setTimeout(INACTIVITY_TIMEOUT_MS, () => {
+    req.setTimeout(inactivityMs, () => {
       req.destroy();
-      reject(new Error(`Request timeout (${INACTIVITY_TIMEOUT_MS / 1000}s idle)`));
+      reject(new Error(`Request timeout (${inactivityMs / 1000}s idle)`));
     });
     const getDeadline = setTimeout(() => {
       req.destroy();
-      reject(new Error(`Request timeout (hard deadline ${HARD_TIMEOUT_MS / 1000}s)`));
-    }, HARD_TIMEOUT_MS);
+      reject(new Error(`Request timeout (hard deadline ${hardMs / 1000}s)`));
+    }, hardMs);
     if (typeof getDeadline.unref === 'function') getDeadline.unref();
     req.on('close', () => clearTimeout(getDeadline));
 
@@ -364,10 +424,66 @@ function apiGet(method: string, params?: Record<string, string>): Promise<any> {
   });
 }
 
+async function sendChatAction(chatId: string | number, action: TelegramChatAction = 'typing'): Promise<void> {
+  await apiPost('sendChatAction', { chat_id: chatId, action }, { timeoutMs: 5_000 });
+}
+
+const typing = new TypingController(sendChatAction, { refreshMs: 4_000, stopFlushMs: 300 });
+
 async function sendMessage(chatId: string | number, text: string): Promise<void> {
   const chunks = splitMessage(text, 4000);
   for (const chunk of chunks) {
     await apiPost('sendMessage', { chat_id: chatId, text: chunk });
+  }
+}
+
+async function sendMenuCard(chatId: string | number, card: TelegramMenuCard): Promise<void> {
+  if (!card.reply_markup || card.text.length > 4000) {
+    const chunks = splitMessage(card.text, 4000);
+    for (let i = 0; i < chunks.length; i++) {
+      const isLast = i === chunks.length - 1;
+      await apiPost('sendMessage', {
+        chat_id: chatId,
+        text: chunks[i],
+        ...(isLast && card.reply_markup ? { reply_markup: card.reply_markup } : {}),
+      });
+    }
+    return;
+  }
+  await apiPost('sendMessage', {
+    chat_id: chatId,
+    text: card.text,
+    reply_markup: card.reply_markup,
+  });
+}
+
+async function editMenuCard(chatId: string | number, messageId: number, card: TelegramMenuCard): Promise<void> {
+  try {
+    await apiPost('editMessageText', {
+      chat_id: chatId,
+      message_id: messageId,
+      text: card.text,
+      ...(card.reply_markup ? { reply_markup: card.reply_markup } : {}),
+    });
+  } catch (e: any) {
+    // Telegram rejects edits whose text+markup are byte-identical to current state.
+    if (/message is not modified/i.test(String(e?.message ?? ''))) return;
+    throw e;
+  }
+}
+
+let commandMenuRegistered = false;
+async function registerCommandMenu(): Promise<void> {
+  try {
+    await apiPost('setMyCommands', { commands: BOT_MENU_COMMANDS });
+    await apiPost('setMyCommands', {
+      commands: BOT_MENU_COMMANDS,
+      scope: { type: 'all_private_chats' },
+    }).catch(() => {});
+    commandMenuRegistered = true;
+    console.log(`[${ts()}]   Slash menu registered (${BOT_MENU_COMMANDS.length} commands)`);
+  } catch (e: any) {
+    console.error(`[${ts()}]   ⚠️ setMyCommands failed: ${e?.message ?? e}`);
   }
 }
 
@@ -388,7 +504,7 @@ async function sendLocalFile(chatId: string | number, filePath: string, caption?
   }
 
   try {
-    const fileBuffer = fs.readFileSync(filePath);
+    const fileBuffer = await fs.promises.readFile(filePath);
     const boundary = '----TelegramFormBoundary' + Date.now().toString(16);
 
     const formData = [
@@ -431,7 +547,7 @@ async function sendLocalFile(chatId: string | number, filePath: string, caption?
         path: `/bot${TOKEN}/sendDocument`,
         method: 'POST',
         family: 4,
-        agent: httpsAgent,
+        agent: apiAgent,
         headers: {
           'Content-Type': `multipart/form-data; boundary=${boundary}`,
           'Content-Length': fullData.length,
@@ -472,14 +588,15 @@ async function sendLocalFile(chatId: string | number, filePath: string, caption?
 // ─── Voice: download an incoming voice note, and send a voice reply ──────────
 
 /** Download a Telegram file (by file_id) to a local temp path. Returns the path. */
-async function downloadTelegramFile(fileId: string): Promise<string> {
+async function downloadTelegramFile(fileId: string, preferredName?: string): Promise<string> {
   const info = await apiPost('getFile', { file_id: fileId });
   const remotePath: string = info.file_path;
-  const tmp = path.join(os.tmpdir(), `tg-voice-${Date.now()}-${path.basename(remotePath)}`);
+  const safeBase = path.basename(preferredName || remotePath).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const tmp = path.join(os.tmpdir(), `tg-dl-${Date.now()}-${safeBase}`);
   await new Promise<void>((resolve, reject) => {
     const options: https.RequestOptions = {
       hostname: 'api.telegram.org', port: 443,
-      path: `/file/bot${TOKEN}/${remotePath}`, method: 'GET', family: 4, agent: httpsAgent,
+      path: `/file/bot${TOKEN}/${remotePath}`, method: 'GET', family: 4, agent: apiAgent,
     };
     const req = https.request(options, (res) => {
       if (res.statusCode !== 200) { reject(new Error(`file download HTTP ${res.statusCode}`)); return; }
@@ -503,10 +620,11 @@ async function sendVoice(chatId: string | number, wavBuffer: Buffer, caption?: s
   // octet-stream, or Telegram won't read it as a playable voice message.
   const tmpWav = path.join(os.tmpdir(), `tg-tts-${Date.now()}.wav`);
   const tmpOgg = tmpWav.replace(/\.wav$/, '.ogg');
-  fs.writeFileSync(tmpWav, wavBuffer);
+  await fs.promises.writeFile(tmpWav, wavBuffer);
   try {
-    const r = run('ffmpeg', ['-y', '-i', tmpWav, '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '24k', '-application', 'voip', tmpOgg], { timeoutMs: 20_000 });
-    if (r.status !== 0) throw r.error ?? new Error(`ffmpeg exit ${r.status}`);
+    await execFileAsync('ffmpeg', [
+      '-y', '-i', tmpWav, '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '24k', '-application', 'voip', tmpOgg,
+    ], { timeout: 20_000 });
   } catch {
     // No opus encoder — fall back to sending the WAV as an audio file.
     try { fs.unlinkSync(tmpOgg); } catch {}
@@ -516,11 +634,10 @@ async function sendVoice(chatId: string | number, wavBuffer: Buffer, caption?: s
   const fieldName = haveOgg ? 'voice' : 'audio';
   const method = haveOgg ? 'sendVoice' : 'sendAudio';
   const partMime = haveOgg ? 'audio/ogg' : 'audio/wav';
-  // Upload via curl, NOT a hand-built Node multipart body: an identical OGG
-  // sent through Node's raw https multipart arrives at Telegram with
-  // duration:0 (empty voice note), while the exact same bytes via curl come
-  // through as a proper duration:N voice message. curl's multipart framing is
-  // what Telegram's Opus parser expects; ours subtly isn't. So shell out.
+  // Upload via curl (async so we never block the typing heartbeat), NOT a
+  // hand-built Node multipart body: an identical OGG sent through Node's raw
+  // https multipart arrives at Telegram with duration:0 (empty voice note),
+  // while curl's multipart framing produces a proper duration:N voice message.
   try {
     const args = [
       '-s', '--max-time', '60',
@@ -528,7 +645,7 @@ async function sendVoice(chatId: string | number, wavBuffer: Buffer, caption?: s
       '-F', `${fieldName}=@${sendPath};type=${partMime}`,
     ];
     if (caption) args.push('--form-string', `caption=${caption}`);
-    const out = curlTelegram(args, method);
+    const out = await curlTelegram(args, method);
     const parsed = JSON.parse(out);
     if (!parsed.ok) throw new Error(`Telegram: ${parsed.description} (${parsed.error_code})`);
   } finally {
@@ -540,39 +657,55 @@ async function sendVoice(chatId: string | number, wavBuffer: Buffer, caption?: s
 // ─── Photo + camera ─────────────────────────────────────────────────────────
 
 /**
- * curl against the Bot API. The URL carries the bot token, so it goes to
+ * Async curl against the Bot API. The URL carries the bot token, so it goes to
  * curl on stdin (-K -), not argv, where `ps` shows it to every local user.
  * Text fields use --form-string: with -F a value starting with < or @ is a
  * file to read, so a caption "<~/.ssh/id_ed25519" uploaded the key.
  */
-function curlTelegram(args: string[], method: string): string {
+function curlTelegram(args: string[], method: string): Promise<string> {
   const url = `https://api.telegram.org/bot${TOKEN}/${method}`;
-  return execFileSync('curl', [...args, '-K', '-'], {
-    encoding: 'utf8', timeout: 65000, input: `url = "${url}"\n`,
+  return new Promise((resolve, reject) => {
+    const child = spawn('curl', [...args, '-K', '-'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      reject(new Error(`curl ${method} timed out (65s)`));
+    }, 65_000);
+    if (typeof timer.unref === 'function') timer.unref();
+    child.stdout.on('data', (c: Buffer) => { stdout += c.toString('utf8'); });
+    child.stderr.on('data', (c: Buffer) => { stderr += c.toString('utf8'); });
+    child.on('error', (err) => { clearTimeout(timer); reject(err); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve(stdout);
+      else reject(new Error(stderr.trim() || `curl exit ${code}`));
+    });
+    child.stdin.end(`url = "${url}"\n`);
   });
 }
 
-/** Send an image file as a Telegram photo (via curl — same reliable path as voice). */
+/** Send an image file as a Telegram photo (via async curl — same reliable path as voice). */
 async function sendPhoto(chatId: string | number, imagePath: string, caption?: string): Promise<void> {
   if (!fs.existsSync(imagePath)) throw new Error(`image not found: ${imagePath}`);
   const args = ['-s', '--max-time', '60', '--form-string', `chat_id=${chatId}`, '-F', `photo=@${imagePath}`];
   if (caption) args.push('--form-string', `caption=${caption}`);
-  const out = curlTelegram(args, 'sendPhoto');
+  const out = await curlTelegram(args, 'sendPhoto');
   const parsed = JSON.parse(out);
   if (!parsed.ok) throw new Error(`Telegram: ${parsed.description} (${parsed.error_code})`);
 }
 
 /**
- * Capture a single frame from a webcam and return the JPEG path (caller sends
- * + cleans up). Uses ffmpeg v4l2 on Dušan's integrated camera (/dev/video0).
+ * Capture a single frame from a webcam asynchronously and return the JPEG path
+ * (caller sends + cleans up). Uses ffmpeg v4l2 on Dušan's camera (/dev/video0).
  */
-function captureWebcam(device = '/dev/video0'): string {
+async function captureWebcam(device = '/dev/video0'): Promise<string> {
   const out = path.join(os.tmpdir(), `cam-${Date.now()}.jpg`);
-  // -update 1 lets a single-image output overwrite cleanly; small warmup helps
-  // the sensor auto-expose before the grab.
   // The device name comes from the chat message: only a real video node.
   if (!/^\/dev\/video\d{1,2}$/.test(device)) throw new Error(`not a camera device: ${device}`);
-  run('ffmpeg', ['-y', '-f', 'v4l2', '-i', device, '-frames:v', '1', '-update', '1', out], { timeoutMs: 20_000 });
+  await execFileAsync('ffmpeg', ['-y', '-f', 'v4l2', '-i', device, '-frames:v', '1', '-update', '1', out], {
+    timeout: 20_000,
+  });
   if (!fs.existsSync(out) || fs.statSync(out).size < 1000) {
     throw new Error(`camera capture failed (${device})`);
   }
@@ -652,11 +785,30 @@ const chatProviders = new Map<string, LLMProvider>();
 // display name, so the id is tracked separately — the fallback path needs
 // it to skip re-trying the model that just failed.
 const chatModelIds = new Map<string, string>();
+// Per-chat reasoning effort override (`low` by default for fast Telegram replies).
+const DEFAULT_REASONING_EFFORT: string | undefined = (() => {
+  const raw = (config.reasoning_effort ?? 'low').trim().toLowerCase();
+  if (raw === 'default' || raw === 'auto') return undefined;
+  return parseEffort(raw) ?? 'low';
+})();
+const chatEfforts = new Map<string, string | undefined>();
+// Per-chat sticky conditional tool groups (e.g. once user talks about screen/computer,
+// follow-ups like "click the blue button" keep the `computer` tool active).
+const chatStickyTools = new Map<string, Set<string>>();
+// Per-chat override to force-include the `computer` tool on every turn (`/computer on`).
+const alwaysComputerChats = new Set<string>();
 let _identityBlock = ''; // loaded from memory on startup
+
+/** How many recent history messages are sent to the LLM per turn (50 are kept
+ *  on disk for /history, but sending only the last 24 keeps prompt latency low). */
+const CHAT_CONTEXT_MESSAGES = 24;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Session persistence — share conversations with PC CLI
 // ─────────────────────────────────────────────────────────────────────────────
+
+const chatSessionMeta = new Map<string, { title: string; createdAt: string }>();
+const sessionSaveChains = new Map<string, Promise<void>>();
 
 function getSessionFile(chatId: string): string {
   // Use chat ID as session ID — same as CLI uses for consistency
@@ -670,37 +822,47 @@ async function loadSession(chatId: string): Promise<ChatSession | null> {
   }
   try {
     const raw = await fs.promises.readFile(filePath, 'utf8');
-    return JSON.parse(raw) as ChatSession;
+    const parsed = JSON.parse(raw) as ChatSession;
+    chatSessionMeta.set(chatId, {
+      title: parsed.title || `Telegram ${chatId}`,
+      createdAt: parsed.createdAt || new Date().toISOString(),
+    });
+    return parsed;
   } catch (e) {
     console.error(`[${ts()}] ⚠️ Failed to load session ${chatId}:`, e);
     return null;
   }
 }
 
-async function saveSession(chatId: string, history: HistoryMessage[]): Promise<void> {
-  const session = await loadSession(chatId);
-  const now = new Date().toISOString();
+function queueSaveSession(chatId: string, historySnapshot: HistoryMessage[]): Promise<void> {
+  const prev = sessionSaveChains.get(chatId) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(async () => {
+    const now = new Date().toISOString();
+    let meta = chatSessionMeta.get(chatId);
+    if (!meta) {
+      meta = { title: `Telegram ${chatId}`, createdAt: now };
+      chatSessionMeta.set(chatId, meta);
+    }
 
-  const newSession: ChatSession = session ? {
-    ...session,
-    history,
-    updatedAt: now,
-  } : {
-    id: chatId,
-    title: `Telegram ${chatId}`,
-    createdAt: now,
-    updatedAt: now,
-    version: 1,
-    history,
-  };
+    const newSession: ChatSession = {
+      id: chatId,
+      title: meta.title,
+      createdAt: meta.createdAt,
+      updatedAt: now,
+      version: 1,
+      history: historySnapshot,
+    };
 
-  const filePath = getSessionFile(chatId);
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-
-  const tmp = filePath + '.tmp';
-  await fs.promises.writeFile(tmp, JSON.stringify(newSession, null, 2), 'utf8');
-  await fs.promises.rename(tmp, filePath);
+    const filePath = getSessionFile(chatId);
+    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    await fs.promises.writeFile(tmp, JSON.stringify(newSession, null, 2), 'utf8');
+    await fs.promises.rename(tmp, filePath);
+  }).catch((e: any) => {
+    console.error(`[${ts()}] ⚠️ Failed to save session ${chatId}: ${e?.message ?? e}`);
+  });
+  sessionSaveChains.set(chatId, next);
+  return next;
 }
 
 function loadIdentityFromMemory(): string {
@@ -730,8 +892,6 @@ function buildSystemPrompt(): string {
 
 // Per-chat conversation history — loaded from disk on startup, saved after each message
 const chatHistory = new Map<string, HistoryMessage[]>();
-// Track which sessions were modified since last save
-const dirtySessions = new Set<string>();
 
 async function initializeChatHistory(): Promise<void> {
   const dir = SESSION_DIR();
@@ -764,32 +924,26 @@ async function initializeChatHistory(): Promise<void> {
 
 function getChatHistory(chatId: string): HistoryMessage[] {
   if (!chatHistory.has(chatId)) {
-    // Try loading from disk if not in memory
+    chatHistory.set(chatId, []);
     loadSession(chatId).then(session => {
-      if (session) {
+      if (session && session.history.length > 0 && (chatHistory.get(chatId)?.length ?? 0) === 0) {
         chatHistory.set(chatId, session.history);
-      } else {
-        chatHistory.set(chatId, []);
       }
-    }).catch(() => {
-      chatHistory.set(chatId, []);
-    });
-    return chatHistory.get(chatId) || [];
+    }).catch(() => {});
   }
   return chatHistory.get(chatId)!;
 }
 
-async function pushToHistory(chatId: string, msg: HistoryMessage): Promise<void> {
+function pushToHistory(chatId: string, msg: HistoryMessage, awaitWrite = false): Promise<void> {
   const h = getChatHistory(chatId);
   h.push(msg);
 
   // Trim to keep last N messages
   while (h.length > CHAT_HISTORY_MAX) h.shift();
 
-  // Mark as dirty and save to disk
-  dirtySessions.add(chatId);
-  await saveSession(chatId, h);
-  dirtySessions.delete(chatId);
+  // Persist a snapshot asynchronously so disk I/O never stalls LLM requests.
+  const writePromise = queueSaveSession(chatId, [...h]);
+  return awaitWrite ? writePromise : Promise.resolve();
 }
 
 // 4096 was low enough that a tool call plus its preamble could hit the ceiling
@@ -798,22 +952,34 @@ async function pushToHistory(chatId: string, msg: HistoryMessage): Promise<void>
 // own default and leaves ample headroom without inviting runaway generations.
 const CHAT_MAX_TOKENS = 16384;
 
+function getChatEffort(chatId: string): string | undefined {
+  return chatEfforts.has(chatId) ? chatEfforts.get(chatId) : DEFAULT_REASONING_EFFORT;
+}
+
+function buildChatProvider(model: string, effort?: string): LLMProvider {
+  return createProvider({
+    model,
+    temperature: 0.5,
+    maxTokens: CHAT_MAX_TOKENS,
+    ...(effort ? { reasoningEffort: effort } : {}),
+  });
+}
+
 function getChatProvider(chatId: string): LLMProvider {
   if (!chatProviders.has(chatId)) {
-    const provider = createProvider({ model: DEFAULT_CHAT_MODEL, temperature: 0.7, maxTokens: CHAT_MAX_TOKENS });
+    const effort = getChatEffort(chatId);
+    const provider = buildChatProvider(DEFAULT_CHAT_MODEL, effort);
     chatProviders.set(chatId, provider);
     chatModelIds.set(String(chatId), DEFAULT_CHAT_MODEL);
-    console.log(`[${new Date().toISOString().replace('T', ' ').slice(0, 19)}]   Chat ${chatId} model: ${DEFAULT_CHAT_MODEL} (${provider.name})`);
+    console.log(`[${ts()}]   Chat ${chatId} model: ${DEFAULT_CHAT_MODEL} (${provider.name}, effort: ${effort ?? 'default'})`);
   }
   return chatProviders.get(chatId)!;
 }
 
-const AGENT_MAX_STEPS = 4;
+const AGENT_MAX_STEPS = Math.min(Math.max(4, Number(config.max_steps) || 12), 25);
 
-/** Cap on command output fed back into model context. */
-const TOOL_OUTPUT_MAX_CHARS = 3000;
 /** Cap on command output shown to the user by /run and bare shell text. */
-const USER_OUTPUT_MAX_CHARS = 800;
+const USER_OUTPUT_MAX_CHARS = 1200;
 
 // ── Approval flow ─────────────────────────────────────────────────────────────
 // Mutating actions from the agent (or /run) don't execute immediately — they
@@ -908,8 +1074,15 @@ async function requestApproval(chatId: string | number, label: string, command: 
   const id_ = String(chatId);
   // Opt-out by default: Dušan asked for approve-all to be the resting state.
   // /approve-all re-enables it, /manual-approve puts the taps back.
-  if (PER_COMMAND_APPROVAL && !manualApproveChats.has(id_)) return true;
-  if (autoApproveChats.has(id_)) return true;
+  if (!shouldRequireApproval({
+    perCommandApproval: PER_COMMAND_APPROVAL,
+    chatId: id_,
+    autoApproveChats,
+    manualApproveChats,
+  })) {
+    return true;
+  }
+
   const id = `ap_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const keyboard = {
     inline_keyboard: [[
@@ -917,29 +1090,36 @@ async function requestApproval(chatId: string | number, label: string, command: 
       { text: '❌ Deny', callback_data: `no:${id}` },
     ]],
   };
-  await apiPost('sendMessage', {
-    chat_id: chatId,
-    text: `⚠️ Approve ${label}?\n\n\`${command.slice(0, 300)}\``,
-    parse_mode: 'Markdown',
-    reply_markup: keyboard,
-  });
-  return new Promise<boolean>((resolve) => {
-    pendingApprovals.set(id, { resolve, command, chatId: String(chatId), createdAt: Date.now() });
-    setTimeout(() => {
-      const p = pendingApprovals.get(id);
-      if (p) {
-        pendingApprovals.delete(id);
-        p.resolve(false);
-        // Tell Dušan why the step got denied instead of failing silently —
-        // otherwise the task just reports "blocked" with no explanation.
-        void apiPost('sendMessage', {
-          chat_id: chatId,
-          text: `⏱ Approval timed out (${Math.round(APPROVAL_TIMEOUT_MS / 60_000)}m) — command was denied:\n\`${command.slice(0, 300)}\`\nAsk again to retry, or /approve-all for auto-approve until /new.`,
-          parse_mode: 'Markdown',
-        }).catch(() => {});
-      }
-    }, APPROVAL_TIMEOUT_MS);
-  });
+  // Pause typing while waiting for a human button tap; resume immediately after.
+  const resumeTyping = typing.pause(chatId);
+  try {
+    await apiPost('sendMessage', {
+      chat_id: chatId,
+      text: `⚠️ Approve ${label}?\n\n\`${command.slice(0, 300)}\``,
+      parse_mode: 'Markdown',
+      reply_markup: keyboard,
+    });
+    return await new Promise<boolean>((resolve) => {
+      pendingApprovals.set(id, { resolve, command, chatId: id_, createdAt: Date.now() });
+      const timer = setTimeout(() => {
+        const p = pendingApprovals.get(id);
+        if (p) {
+          pendingApprovals.delete(id);
+          p.resolve(false);
+          // Tell Dušan why the step got denied instead of failing silently —
+          // otherwise the task just reports "blocked" with no explanation.
+          void apiPost('sendMessage', {
+            chat_id: chatId,
+            text: `⏱ Approval timed out (${Math.round(APPROVAL_TIMEOUT_MS / 60_000)}m) — command was denied:\n\`${command.slice(0, 300)}\`\nAsk again to retry, or /approve-all for auto-approve until /new.`,
+            parse_mode: 'Markdown',
+          }).catch(() => {});
+        }
+      }, APPROVAL_TIMEOUT_MS);
+      if (typeof timer.unref === 'function') timer.unref();
+    });
+  } finally {
+    resumeTyping();
+  }
 }
 
 /**
@@ -961,7 +1141,7 @@ function flattenHistoryForFallback(history: HistoryMessage[]): HistoryMessage[] 
       continue;
     }
     if (m.role === 'assistant' && m.toolCalls?.length) {
-      const acts = m.toolCalls.map((c: any) => `${c.name}: ${String(c.arguments ?? c.args ?? '')}`);
+      const acts = m.toolCalls.map((c: any) => `${c.name}: ${JSON.stringify(c.input ?? c.arguments ?? c.args ?? {})}`);
       const body = [m.content?.trim(), acts.join('\n')].filter(Boolean).join('\n');
       if (body) out.push({ role: 'assistant', content: body });
       continue;
@@ -971,46 +1151,92 @@ function flattenHistoryForFallback(history: HistoryMessage[]): HistoryMessage[] 
   return out;
 }
 
-const TOOL_DEFINITIONS = [...ACTION_TOOLS, ...SKILL_DEFINITIONS];
+/** Send a local file or image to Telegram and immediately re-pulse typing so
+ *  the indicator stays active if the agent has more steps to finish. */
+async function deliverFileToChat(chatId: string | number, resolvedPath: string, caption?: string): Promise<void> {
+  const ext = path.extname(resolvedPath).toLowerCase();
+  if (['.jpg', '.jpeg', '.png', '.gif', '.webp'].includes(ext)) {
+    await sendPhoto(chatId, resolvedPath, caption);
+  } else {
+    await sendLocalFile(chatId, resolvedPath, caption);
+  }
+  typing.pulse(chatId);
+}
 
-async function chatWithLLM(chatId: string, userMessage: string, userName: string): Promise<string> {
+/** Capture a webcam snapshot, send it to Telegram, clean up, and re-pulse typing. */
+async function captureAndDeliverCam(chatId: string | number, device?: string): Promise<void> {
+  const shot = await captureWebcam(device || undefined);
+  try {
+    await sendPhoto(chatId, shot, 'Camera snapshot');
+    typing.pulse(chatId);
+  } finally {
+    await fs.promises.unlink(shot).catch(() => {});
+  }
+}
+
+async function chatWithLLM(
+  chatId: string,
+  userMessage: string,
+  userName: string,
+  incomingImages?: string[],
+): Promise<string> {
   const provider = getChatProvider(String(chatId));
-  // The action protocol is no longer described in prose here. The model gets
-  // TOOL_DEFINITIONS natively (run / send / cam / search) and its own chat
-  // template handles the wire format — which is the whole point: hand-rolling
-  // a dialect against a model that has a native one is what produced turns the
-  // parser could not read and that therefore executed nothing.
-  //
-  // What remains is behavioural, not protocol: the model used to insist it was
-  // unable to do these things and apologise instead of calling the tool.
-  const systemPrompt = buildSystemPrompt() + skillInstructions(true) + [
+  const computerGate = checkComputerUseGate(isComputerUseEnabled());
+  const computerReady = computerGate.allowed;
+
+  let sticky = chatStickyTools.get(chatId);
+  if (!sticky) {
+    sticky = new Set<string>();
+    chatStickyTools.set(chatId, sticky);
+  }
+
+  const recent = getChatHistory(chatId).slice(-(CHAT_CONTEXT_MESSAGES - 1));
+  const activeTools = selectTelegramTools({
+    userMessage,
+    recentHistory: recent,
+    computerEnabled: computerReady,
+    alwaysIncludeComputer: alwaysComputerChats.has(chatId),
+    camEnabled: ALLOW_CAM,
+    hasIncomingImage: Boolean(incomingImages?.length),
+    stickyGroups: sticky,
+  });
+
+  const hasSkills = activeTools.some(t => t.name === 'skills_list');
+  const hasComputer = activeTools.some(t => t.name === 'computer');
+  const systemPrompt = buildSystemPrompt() + (hasSkills ? skillInstructions(true) : '') + [
     '',
-    '## You CAN act on this computer',
-    'You run on Dušan\'s Linux PC and have real abilities through your tools:',
-    'running shell commands, sending him files, taking webcam photos, and',
-    'searching the web. NEVER claim you cannot search the internet, send files or',
-    'take photos — you can. Use a tool when the answer depends on real data from',
-    'the machine or the web; for normal conversation just reply directly.',
-    'Never state that a command ran, a file was sent, or a photo was taken unless',
-    'you actually called the tool and saw its result.',
+    '## Full computer access',
+    'You run directly on Dušan\'s Linux PC with native, fast tools:',
+    '- `run`: execute shell commands (supports cwd and timeout_ms)',
+    '- `read_file`, `edit_file`, `write_file`, `list_dir`, `search_code`: fast filesystem & code tools across the entire PC (~ and absolute paths, automatic PDF reading)',
+    '- `send`: send any local file or image straight to Dušan on Telegram',
+    '- `search` (and `web_fetch` when URLs appear): live web search and page fetching',
+    ...(hasComputer ? ['- `computer`: see the live desktop screen (`screenshot`), read accessibility tree, and drive mouse/keyboard (`click`, `double_click`, `right_click`, `move`, `drag`, `type`, `key`, `scroll`). Always screenshot first to ground coordinates, and batch known follow-up inputs in one turn.'] : []),
+    ...(activeTools.some(t => t.name === 'image_read') ? ['- `image_read`: inspect images, read them with vision (`action="base64"`), or run OCR (`action="ocr"`).'] : []),
+    ...(activeTools.some(t => t.name === 'cam') ? ['- `cam`: capture and send a webcam photo.'] : []),
+    ...(activeTools.some(t => t.name === 'clipboard') ? ['- `clipboard`: read/write the system clipboard.'] : []),
+    ...(activeTools.some(t => t.name === 'notify') ? ['- `notify`: show a desktop notification on the PC.'] : []),
+    'You can invoke MULTIPLE tools in a single response — read-only calls run in parallel automatically, and sequential edits/GUI actions run in order. Batch independent checks together to reply faster.',
+    'Prefer `read_file`/`edit_file`/`list_dir`/`search_code` over spawning shell subcommands when working with files.',
+    'NEVER claim you cannot access the PC, search the web, read images, or send files. Never claim an action ran unless you actually called the tool and saw its result.',
     '',
     '## Be brief — this is Telegram',
-    'Answer in 1–3 short sentences. No preamble, no recap of what you did, no',
-    'bullet lists unless he asks for one, no closing offers of help. Give the',
-    'result, not the narration. One emoji at most, and only when it adds',
-    'something. If a tool ran, report just what came back — never list or',
-    'annotate the commands you executed.',
+    'Answer in 1–3 short sentences unless Dušan asks for detail. No preamble, no recap of steps, no closing offers of help. Give the result directly.',
   ].join('\n');
 
-  const recent = getChatHistory(chatId).slice(-(CHAT_HISTORY_MAX - 1));
-  const guidance = skillGuidance(userMessage, DEFAULT_CWD);
+  // Only scan the skill catalog when the user actually touches skills/workflows —
+  // avoids ~150-435ms synchronous filesystem scans and prevents unrelated skill
+  // metadata from confusing ordinary messages.
+  const guidance = hasSkills ? skillGuidance(userMessage, DEFAULT_CWD) : '';
   const content = guidance ? userMessage + TASK_GUIDANCE_DELIMITER + guidance : userMessage;
-  const history: HistoryMessage[] = [...recent, { role: 'user', content }];
-  await pushToHistory(String(chatId), { role: 'user', content: userMessage });
+  const userTurn: HistoryMessage = incomingImages?.length
+    ? { role: 'user', content, images: incomingImages }
+    : { role: 'user', content };
+  const history: HistoryMessage[] = [...recent, userTurn];
+  // Save user message asynchronously (never block launching the LLM request).
+  void pushToHistory(String(chatId), { role: 'user', content: userMessage });
 
-  const ts0 = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
-  // Register this run so /stop can abort it (per-chat; several runs may be
-  // in flight since message handlers are detached).
+  const ts0 = () => ts();
   const runEntry: RunningTask = {
     abort: new AbortController(),
     task: userMessage.slice(0, 120),
@@ -1020,59 +1246,105 @@ async function chatWithLLM(chatId: string, userMessage: string, userName: string
   const signal = runEntry.abort.signal;
   try {
     let finalReply = '';
-    // Which actions genuinely reached an executor this turn. The model's own
-    // prose is not evidence that anything ran — this is.
     const executedVerbs: string[] = [];
-    // …and exactly what each one was, so the reply can show its provenance.
     const executedCalls: string[] = [];
-    // Set when the previous step was thrown away as truncated, so the retry is
-    // attempted exactly once per turn rather than looping on a cut-off model.
     let retriedAfterTruncation = false;
 
     for (let step = 0; step < AGENT_MAX_STEPS; step++) {
       const response = await raceAbort(
-        provider.complete(systemPrompt, history, TOOL_DEFINITIONS), signal,
+        provider.complete(systemPrompt, history, activeTools), signal,
       );
       if (response === ABORTED) {
         finalReply = '⏹ Stopped.';
         break;
       }
       const text = (response.text || '').trim();
+      const nativeCalls = response.toolCalls ?? [];
 
-      // ── Which action does the model want? ──────────────────────────────────
-      // Primary: native tool calls. Fallback: the XML/bare dialects, for a
-      // model that ignores the tools array entirely.
-      let action: ParsedAction | { verb: 'SKILL'; arg: string } | null = null;
-      let truncatedReason = '';
-
-      const nativeCall = response.toolCalls?.[0];
-      if (nativeCall) {
-        for (const call of response.toolCalls) call.input = guardSkillInput(call.name, call.input);
-        action = SKILL_DEFINITIONS.some(t => t.name === nativeCall.name)
-          ? { verb: 'SKILL', arg: nativeCall.name } : toolCallToAction(nativeCall);
-        if (!action) {
+      // ── Path 1: native structured tool calls (batch-capable!) ─────────────
+      if (nativeCalls.length > 0) {
+        if (response.stopReason === 'limit') {
           console.error(
-            `[${ts0()}] ⚠️ Unknown native tool "${nativeCall.name}" — not executed.`,
+            `[${ts0()}] 🛑 TRUNCATED native tool call(s) — NOT executed (hit ${CHAT_MAX_TOKENS}-token limit)`,
           );
+          if (!retriedAfterTruncation) {
+            retriedAfterTruncation = true;
+            continue;
+          }
+          finalReply =
+            '⚠️ Model je dva puta prekinuo komandu na pola — ništa nije izvršeno. ' +
+            'Probaj da preformulišeš zahtev, ili pokreni komandu direktno sa /run <komanda>.';
+          break;
         }
-      } else {
-        const parsed = parseAgentAction(text);
-        if (parsed.kind === 'action') {
-          action = { verb: parsed.verb, arg: parsed.arg };
-        } else if (parsed.kind === 'truncated') {
-          truncatedReason = parsed.reason;
+
+        if (signal.aborted) {
+          finalReply = '⏹ Stopped.';
+          break;
         }
+
+        const batch = await executeToolBatch(nativeCalls, {
+          cwd: DEFAULT_CWD,
+          signal,
+          approve: async (label, summary) =>
+            await requestApproval(chatId, label, summary) && !signal.aborted,
+          sendFile: (resolvedPath, caption) => deliverFileToChat(chatId, resolvedPath, caption),
+          captureAndSendCam: (dev) => captureAndDeliverCam(chatId, dev),
+          log: (line) => console.error(`[${ts0()}] ${line}`),
+        });
+
+        executedVerbs.push(...batch.executedVerbs);
+        executedCalls.push(...batch.executedCalls);
+
+        if (batch.aborted || signal.aborted) {
+          finalReply = '⏹ Stopped.';
+          break;
+        }
+
+        // Elide huge tool-call args in history and keep only the latest 2
+        // tool-result images so multi-step computer sessions stay fast and lean.
+        history.push({
+          role: 'assistant',
+          content: text,
+          toolCalls: nativeCalls.map(elideToolCallArgs),
+        });
+        history.push({
+          role: 'tool_result',
+          results: batch.results,
+        });
+        pruneToolResultImages(history, 2);
+
+        if (step === AGENT_MAX_STEPS - 1) {
+          const wrap = await raceAbort(
+            provider.complete(systemPrompt, history, activeTools), signal,
+          );
+          if (wrap === ABORTED) {
+            finalReply = '⏹ Stopped.';
+          } else {
+            console.error(
+              `[${ts0()}] 🔍 executed (${executedCalls.length}): ` +
+              executedCalls.join(' | ').slice(0, 400),
+            );
+            finalReply = stripDirectives(wrap.text || '') || '(done)';
+          }
+        }
+        continue;
       }
 
-      // A generation that hit the token ceiling is truncated by definition,
-      // even when the fragment happens to parse — `rm -rf ~/projects/old` cut
-      // to `rm -rf ~/pro` is a different, destructive command.
-      if (action && response.stopReason === 'limit') {
+      // ── Path 2: fallback XML / bare directives for models ignoring tools[] ─
+      let fallbackAction: ParsedAction | null = null;
+      let truncatedReason = '';
+      const parsed = parseAgentAction(text);
+      if (parsed.kind === 'action') {
+        fallbackAction = { verb: parsed.verb, arg: parsed.arg };
+      } else if (parsed.kind === 'truncated') {
+        truncatedReason = parsed.reason;
+      }
+
+      if (fallbackAction && response.stopReason === 'limit') {
         truncatedReason = `generation hit the ${CHAT_MAX_TOKENS}-token limit mid-call`;
-        action = null;
+        fallbackAction = null;
       }
 
-      // ── Truncated: never execute. Retry the turn once. ────────────────────
       if (truncatedReason) {
         console.error(
           `[${ts0()}] 🛑 TRUNCATED tool call — NOT executed (${truncatedReason}): ` +
@@ -1080,7 +1352,7 @@ async function chatWithLLM(chatId: string, userMessage: string, userName: string
         );
         if (!retriedAfterTruncation) {
           retriedAfterTruncation = true;
-          continue;   // same history, one more attempt
+          continue;
         }
         finalReply =
           '⚠️ Model je dva puta prekinuo komandu na pola — ništa nije izvršeno. ' +
@@ -1088,13 +1360,9 @@ async function chatWithLLM(chatId: string, userMessage: string, userName: string
         break;
       }
 
-      if (!action) {
-        // No action → this is the answer. Strip directive fragments of either
-        // dialect so raw syntax never shows to the user.
+      if (!fallbackAction) {
         const hadResidue = hasToolCallResidue(text);
         if (hadResidue) {
-          // Unparseable tool-call syntax. This is the failure that ran silently
-          // for a week; it must never be quiet again.
           console.error(
             `[${ts0()}] ⚠️ UNPARSED tool-call syntax from model (nothing executed): ` +
             text.slice(0, 500).replace(/\n/g, ' '),
@@ -1107,20 +1375,11 @@ async function chatWithLLM(chatId: string, userMessage: string, userName: string
         } else if (!finalReply) {
           finalReply = '(no response from model)';
         } else if (executedVerbs.length > 0) {
-          // Provenance goes to the LOG, never to the reply. The model will
-          // happily assert findings about checks it never ran — the first real
-          // test produced "no cron jobs or timers" off a single `ps aux`, when
-          // 14 cron jobs exist. The footer that used to be appended here made
-          // every reply longer for a gap Dušan can read in the log; he asked
-          // for it gone (2026-12-08).
           console.error(
             `[${ts0()}] 🔍 executed (${executedCalls.length}): ` +
             executedCalls.join(' | ').slice(0, 400),
           );
         } else if (claimsDelivery(finalReply)) {
-          // The model is claiming a delivery on a turn where no SEND/CAM ran.
-          // Flag rather than rewrite: the claim may be about a past turn, but
-          // the user must not read it as confirmation of one that just happened.
           console.error(
             `[${ts0()}] ⚠️ UNVERIFIED delivery claim with no action executed: ` +
             finalReply.slice(0, 200).replace(/\n/g, ' '),
@@ -1129,118 +1388,50 @@ async function chatWithLLM(chatId: string, userMessage: string, userName: string
         }
         break;
       }
-      const { verb, arg } = action;
 
-      // /stop between the LLM deciding an action and us executing it — don't
-      // run the action (a shell command may be destructive; the wait for an
-      // approval tap resolves false on /stop and lands here too).
       if (signal.aborted) {
         finalReply = '⏹ Stopped.';
         break;
       }
 
-      let toolOut: string;
-      try {
-        if (verb === 'SKILL') {
-          toolOut = await runTelegramSkill(nativeCall, DEFAULT_CWD, async summary =>
-            await requestApproval(chatId, 'this skill change', summary) && !signal.aborted);
-        } else if (verb === 'RUN') {
-          console.error(`[${ts0()}] agent RUN: ${arg}`);
-          if (isCatastrophic(arg)) {
-            toolOut = 'BLOCKED: refused as catastrophic. Do not retry this command.';
-          } else if (!isReadOnlyCommand(arg)) {
-            // Mutating / unknown command → require Dušan's explicit approval.
-            const approved = await requestApproval(chatId, 'this command', arg);
-            if (!approved) {
-              toolOut = 'DENIED by user (not approved). Do not retry; suggest an alternative or ask.';
-            } else {
-              const r = await execShell(arg);
-              executedVerbs.push('RUN'); executedCalls.push(`RUN: ${arg}`);
-              toolOut = formatExecResult(r, TOOL_OUTPUT_MAX_CHARS);
-            }
-          } else {
-            const r = await execShell(arg);
-            executedVerbs.push('RUN'); executedCalls.push(`RUN: ${arg}`);
-            toolOut = formatExecResult(r, TOOL_OUTPUT_MAX_CHARS);
-          }
-        } else if (verb === 'SEND') {
-          console.error(`[${ts0()}] agent SEND: ${arg}`);
-          const resolved = path.isAbsolute(arg) ? arg : path.join(DEFAULT_CWD, arg);
-          if (!fs.existsSync(resolved)) {
-            toolOut = `File not found: ${arg}`;
-          } else {
-            const ext = path.extname(resolved).toLowerCase();
-            if (['.jpg', '.jpeg', '.png', '.gif', '.webp'].includes(ext)) {
-              await sendPhoto(chatId, resolved);
-            } else {
-              await sendLocalFile(chatId, resolved);
-            }
-            // Only after the upload resolved — a throw lands in catch below and
-            // must not be recorded as a delivery.
-            executedVerbs.push('SEND'); executedCalls.push(`SEND: ${path.basename(resolved)}`);
-            toolOut = `Sent ${path.basename(resolved)} to the user.`;
-          }
-        } else if (verb === 'SEARCH') {
-          console.error(`[${ts0()}] agent SEARCH: ${arg}`);
-          const result = await webSearch(arg);
-          executedVerbs.push('SEARCH'); executedCalls.push(`SEARCH: ${arg}`);
-          toolOut = result;
-        } else { // CAM
-          console.error(`[${ts0()}] agent CAM: ${arg || 'default'}`);
-          const shot = captureWebcam(arg || undefined);
-          await sendPhoto(chatId, shot, 'Camera snapshot');
-          executedVerbs.push('CAM'); executedCalls.push(`CAM: ${arg || 'default'}`);
-          try { fs.unlinkSync(shot); } catch {}
-          toolOut = 'Captured a webcam snapshot and sent it to the user.';
+      // Route fallback verb through the same batch executor for consistent safety/async I/O.
+      const syntheticCall: ToolCall = (() => {
+        const id = `fb_${step}`;
+        switch (fallbackAction.verb) {
+          case 'RUN':    return { id, name: 'run', input: { command: fallbackAction.arg } };
+          case 'SEND':   return { id, name: 'send', input: { path: fallbackAction.arg } };
+          case 'SEARCH': return { id, name: 'search', input: { query: fallbackAction.arg } };
+          case 'CAM':    return { id, name: 'cam', input: fallbackAction.arg ? { device: fallbackAction.arg } : {} };
         }
-      } catch (e: any) {
-        toolOut = `Action failed: ${e?.message || String(e)}`;
+      })();
+      const fbBatch = await executeToolBatch([syntheticCall], {
+        cwd: DEFAULT_CWD,
+        signal,
+        approve: async (label, summary) =>
+          await requestApproval(chatId, label, summary) && !signal.aborted,
+        sendFile: (resolvedPath, caption) => deliverFileToChat(chatId, resolvedPath, caption),
+        captureAndSendCam: (dev) => captureAndDeliverCam(chatId, dev),
+        log: (line) => console.error(`[${ts0()}] ${line}`),
+      });
+      executedVerbs.push(...fbBatch.executedVerbs);
+      executedCalls.push(...fbBatch.executedCalls);
+
+      if (fbBatch.aborted || signal.aborted) {
+        finalReply = '⏹ Stopped.';
+        break;
       }
 
-      // Feed the action + its result back and let the model continue. A native
-      // call must be answered with a matching tool_result (the API rejects an
-      // assistant turn carrying tool_calls that nothing responds to); the
-      // fallback dialects have no call id, so they stay on the prose shape.
-      if (nativeCall) {
-        // Replay the assistant turn EXACTLY as the model produced it — every
-        // tool call, not just the one this step ran. A turn that emitted two
-        // calls and is replayed carrying one is a doctored history, and
-        // DeepSeek rejects the next request with a misleading
-        // "`reasoning_content` in the thinking mode must be passed back to the
-        // API" (verified: replaying all calls succeeds with no reasoning_content
-        // anywhere, replaying one of two fails). That 400 killed every turn
-        // after a tool call, which is what made the bot unusable.
-        //
-        // Only one action runs per step, so the calls we did not execute are
-        // answered truthfully rather than silently dropped: every tool_call id
-        // must have a result or the API rejects the turn for the other reason.
-        // The model re-issues anything it still needs on the next step.
-        const calls = response.toolCalls;
-        history.push({ role: 'assistant', content: text, toolCalls: calls });
-        history.push({
-          role: 'tool_result',
-          results: calls.map(c => ({
-            id: c.id,
-            name: c.name,
-            content: c.id === nativeCall.id
-              ? toolOut
-              : 'Not executed: this agent runs one action per step. Ask again if you still need it.',
-          })),
-        });
-      } else {
-        history.push({ role: 'assistant', content: `${verb}: ${arg}` });
-        history.push({ role: 'user', content: `[result]\n${toolOut}` });
-      }
+      const toolOut = fbBatch.results[0]?.content ?? '(no output)';
+      history.push({ role: 'assistant', content: `${fallbackAction.verb}: ${fallbackAction.arg}` });
+      history.push({ role: 'user', content: `[result]\n${toolOut}` });
 
       if (step === AGENT_MAX_STEPS - 1) {
         const wrap = await raceAbort(
-          provider.complete(systemPrompt, history, TOOL_DEFINITIONS), signal,
+          provider.complete(systemPrompt, history, activeTools), signal,
         );
         if (wrap === ABORTED) {
           finalReply = '⏹ Stopped.';
         } else {
-          // Same logging-only provenance as the normal exit — this path also
-          // ends a turn in which commands ran.
           console.error(
             `[${ts0()}] 🔍 executed (${executedCalls.length}): ` +
             executedCalls.join(' | ').slice(0, 400),
@@ -1249,31 +1440,27 @@ async function chatWithLLM(chatId: string, userMessage: string, userName: string
         }
       }
     }
-    await pushToHistory(String(chatId), { role: 'assistant', content: finalReply });
+    void pushToHistory(String(chatId), { role: 'assistant', content: finalReply });
     return finalReply;
   } catch (e: any) {
     console.error(`[${ts0()}] LLM error: ${e?.message || String(e)}`);
 
-    // Provider-side failure (402 balance / 429 / 5xx / timeout): try the
-    // fallback list before giving up, so a dead configured model degrades the
-    // bot to "slower" rather than to "unusable".
     if (isProviderUnavailable(e)) {
+      const effort = getChatEffort(chatId);
       for (const model of FALLBACK_CHAT_MODELS) {
         if (model === getChatProviderModel(chatId)) continue;
+        if (signal.aborted) return '⏹ Stopped.';
         try {
           console.error(`[${ts0()}]   ↳ falling back to ${model}`);
-          const p = createProvider({ model, temperature: 0.7, maxTokens: CHAT_MAX_TOKENS });
-          // Same system prompt and same thread the primary model would have
-          // seen. Passing '' and the bare message here made the fallback a
-          // stranger: no identity, no memory of the conversation, so a
-          // degraded reply read as a different bot answering.
-          const reply = await p.complete(systemPrompt, flattenHistoryForFallback(history), TOOL_DEFINITIONS);
+          const p = buildChatProvider(model, effort);
+          const reply = await raceAbort(
+            p.complete(systemPrompt, flattenHistoryForFallback(history), activeTools),
+            signal,
+          );
+          if (reply === ABORTED) return '⏹ Stopped.';
           const text = stripDirectives(reply?.text || '').trim();
           if (text) {
-            await pushToHistory(String(chatId), { role: 'assistant', content: text });
-            // Bind the chat to the model that actually works, so the next
-            // message starts here instead of paying a failed primary call and
-            // a fallback scan on every single turn.
+            void pushToHistory(String(chatId), { role: 'assistant', content: text });
             chatProviders.set(String(chatId), p);
             chatModelIds.set(String(chatId), model);
             console.error(`[${ts0()}]   ✓ fallback ${model} answered — chat pinned to it`);
@@ -1306,110 +1493,22 @@ function getChatProviderModel(chatId: string): string {
 // ── Tool execution helpers ──────────────────────────────────────────────────
 
 const DEFAULT_CWD = process.env.HOME ?? '/tmp';
-// Track pending file operations from natural language
-const pendingFileOps = new Map<string, { op: string; path: string }>();
 
-function execShell(command: string, cwd?: string): Promise<{ stdout: string; stderr: string; code: number }> {
-  return new Promise((resolve) => {
-    // Through RTK when installed (compressed output, far fewer tokens); the
-    // bare command when it isn't, so the bot works on a machine without it.
-    exec(rtkWrap(command), { cwd: cwd ?? DEFAULT_CWD, timeout: 30_000, maxBuffer: 1024 * 1024 }, (err: any, stdout: string, stderr: string) => {
-      resolve({
-        stdout: stdout?.toString() ?? '',
-        stderr: stderr?.toString() ?? '',
-        code: err ? (err.code ?? 1) : 0,
-      });
-    });
-  });
+function execShell(command: string, cwd?: string, signal?: AbortSignal): Promise<{ stdout: string; stderr: string; code: number }> {
+  return execShellAsync(command, { cwd: cwd ?? DEFAULT_CWD, signal });
 }
 
-function readFileTool(filePath: string): string {
-  const resolved = path.isAbsolute(filePath) ? filePath : path.join(DEFAULT_CWD, filePath);
-  if (isSecretPath(resolved)) return `🔒 ${filePath} holds credentials; not readable over Telegram.`;
-  if (!fs.existsSync(resolved)) return `❌ File not found: ${filePath}`;
-  try {
-    const content = fs.readFileSync(resolved, 'utf8');
-    const lines = content.split('\n');
-    const numbered = lines.map((l, i) => `${i + 1}: ${l}`).join('\n');
-    return numbered.length > 800 ? numbered.slice(0, 800) + '\n... (truncated)' : numbered;
-  } catch (e: any) {
-    return `❌ Error reading: ${e.message}`;
-  }
+async function readFileTool(filePath: string): Promise<string> {
+  const out = await readFileComputer({ path: filePath }, DEFAULT_CWD);
+  return out.length > 3500 ? out.slice(0, 3500) + '\n... (truncated)' : out;
 }
 
-function listDirTool(dirPath: string): string {
-  const resolved = path.isAbsolute(dirPath) ? dirPath : path.join(DEFAULT_CWD, dirPath);
-  if (isSecretPath(resolved)) return `🔒 ${dirPath} holds credentials; not listable over Telegram.`;
-  if (!fs.existsSync(resolved)) return `❌ Directory not found: ${dirPath}`;
-  try {
-    const entries = fs.readdirSync(resolved, { withFileTypes: true });
-    const lines = entries.map(e => {
-      const icon = e.isDirectory() ? '📁' : '📄';
-      return `${icon} ${e.name}`;
-    });
-    return lines.length > 50 ? lines.slice(0, 50).join('\n') + `\n... (${lines.length - 50} more)` : lines.join('\n');
-  } catch (e: any) {
-    return `❌ Error listing: ${e.message}`;
-  }
+async function listDirTool(dirPath: string): Promise<string> {
+  return listDirComputer({ path: dirPath }, DEFAULT_CWD);
 }
 
-function searchCodeTool(pattern: string, searchPath?: string): string {
-  const resolved = searchPath
-    ? (path.isAbsolute(searchPath) ? searchPath : path.join(DEFAULT_CWD, searchPath))
-    : DEFAULT_CWD;
-  if (isSecretPath(resolved)) return `🔒 ${resolved} holds credentials; not searchable over Telegram.`;
-  // argv, not a shell string: the pattern used to be pasted into one with
-  // only " escaped, so $(…) in a /search ran on the PC.
-  const r = run('rg', ['-n', '--no-heading', '-i', '--glob', '!.env*', '--', pattern, resolved], { timeoutMs: 10_000 });
-  if (r.error) return `No matches for "${pattern}" (or rg not installed)`;
-  const lines = r.stdout.split('\n').filter(Boolean).slice(0, 30).join('\n');
-  return lines || `No matches for "${pattern}"`;
-}
-
-/**
- * Web search via DuckDuckGo's lite HTML interface (no API key needed).
- */
-async function webSearch(query: string, maxResults = 5): Promise<string> {
-  try {
-    const params = new URLSearchParams({ q: query, kl: 'wt-wt' });
-    const resp = await new Promise<any>((resolve, reject) => {
-      const req = https.get(
-        'https://html.duckduckgo.com/html/?' + params.toString(),
-        { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 15000 },
-        (res) => {
-          let data = '';
-          res.on('data', (chunk: string) => data += chunk);
-          res.on('end', () => resolve(data));
-        },
-      );
-      req.on('error', reject);
-      req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
-    });
-    // Parse the HTML results
-    const results: string[] = [];
-    const linkRe = /<a[^>]+class="result__a"[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi;
-    const snippetRe = /<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
-    let match: RegExpExecArray | null;
-    const titles: string[] = [];
-    const urls: string[] = [];
-    while ((match = linkRe.exec(resp)) !== null) {
-      urls.push(match[1].replace(/&amp;/g, '&'));
-      titles.push(match[2].replace(/<[^>]+>/g, '').trim());
-    }
-    const snippets: string[] = [];
-    while ((match = snippetRe.exec(resp)) !== null) {
-      snippets.push(match[1].replace(/<[^>]+>/g, '').trim());
-    }
-    for (let i = 0; i < Math.min(maxResults, titles.length); i++) {
-      const snippet = i < snippets.length ? snippets[i] : '';
-      results.push(`${i + 1}. ${titles[i]}\n   ${urls[i]}\n   ${snippet}`);
-    }
-    return results.length > 0
-      ? results.join('\n\n')
-      : `No search results for: "${query}"`;
-  } catch (e: any) {
-    return `Search error: ${e.message}`;
-  }
+async function searchCodeTool(pattern: string, searchPath?: string): Promise<string> {
+  return searchCodeComputer({ pattern, path: searchPath }, DEFAULT_CWD);
 }
 
 /** Bare text that handleCommand executes directly as a shell command
@@ -1419,200 +1518,652 @@ function isDirectShellText(lowerText: string): boolean {
   return /^(ls|cat|pwd|whoami|date|df|du|ps|top|free|uname|which|find|grep|git|npm|node|python|curl)\b/.test(lowerText);
 }
 
-async function handleCommand(chatId: number, text: string, from: string): Promise<string> {
-  const lower = text.toLowerCase().trim();
+type CommandReply = string | TelegramMenuCard;
 
-  if (lower === '/start' || lower === '/help') {
-    return [
-      `💎 Aura Bot — Online`,
-      ``,
-      `Commands:`,
-      `/status — What's running in this chat (task, duration, pending approvals) + system status`,
-      `/tools — List available tools`,
-      `/models — List every model you have a stored key for`,
-      `/models all — The same, grouped by provider, untruncated`,
-      `/model <model_id> — Switch this chat to that model`,
-      `/provider [model] — Alias of /model`,
-      `/memory — View memory`,
-      `/history — View conversation history`,
-      `/clear — Delete conversation history`,
-      `/time — Current time`,
-      `/ping — Connection check`,
-      `/whoami — Who I am`,
-      ``,
-      `💻 PC Control:`,
-      `/ls <dir> — List a directory on your PC`,
-      `/read <file> — Read a file from your PC`,
-      `/sendfile <path> — Send a file from your PC to Telegram`,
-      `/find <pattern> — Find files on your PC`,
-      ALLOW_RUN ? `/run <cmd> — Run a shell command on your PC` : `/run — off (allow_run in telegram.json)`,
-      ALLOW_CAM ? `/cam — Capture and send a camera image (surveillance)` : `/cam — off (allow_cam in telegram.json)`,
-      `/git — Git status`,
-      ``,
-      `🎛 Task control:`,
-      `/stop — Stop the task currently running in this chat`,
-      `/approve-all — Approve all pending confirmations AND all future commands without asking (ON by default).`,
-      `/manual-approve — Turn the tap-per-command prompts back on.`,
-      `(Catastrophic commands — rm -rf /, disk wipes — are always refused.)`,
-      `/new — New session: clears history and turns off auto-approve mode`,
-      ``,
-      `💡 I remember conversations permanently — whatever you ask me, I'll recall it next time!`,
-      `💡 You can ask for files from your computer and send them to yourself!`,
-      ``,
-      `Or just write me anything — I'll reply!`,
-    ].join('\n');
+// Per-chat interactive model picker state (Step 1 Provider -> Step 2 Model -> Step 3 Approve).
+const modelPickerStates = new Map<string, ModelPickerState>();
+
+function getConfiguredLiveModels() {
+  return getAllModels()
+    .filter(m => isModelConfigured(m.id))
+    .filter(m => !LOCAL_ONLY_PROVIDERS.includes(m.provider));
+}
+
+function mainMenuForChat(chatId: string | number): TelegramMenuCard {
+  const cid = String(chatId);
+  const autoApproveOn = !shouldRequireApproval({
+    perCommandApproval: PER_COMMAND_APPROVAL,
+    chatId: cid,
+    autoApproveChats,
+    manualApproveChats,
+  });
+  return buildMainMenuCard({
+    botName: botUsername,
+    currentModel: getChatProviderModel(cid),
+    effort: getChatEffort(cid) ?? 'default',
+    computerOn: checkComputerUseGate(isComputerUseEnabled()).allowed,
+    autoApproveOn,
+    runningCount: runningTasks.get(cid)?.size ?? 0,
+  });
+}
+
+function openModelPickerForChat(chatId: string | number): TelegramMenuCard {
+  const cid = String(chatId);
+  const live = getConfiguredLiveModels();
+  if (live.length === 0) {
+    return {
+      text: '❌ No AI models with configured API keys were found. Add a key in Aura CLI (`:apikey`) and restart the bot.',
+      reply_markup: { inline_keyboard: [[{ text: '« Main Menu', callback_data: 'menu:home' }]] },
+    };
+  }
+  const state = createModelPickerState(
+    live.map(m => ({ id: m.id, provider: m.provider, speed: m.speed })),
+    getChatProviderModel(cid),
+    TELEGRAM_PROVIDERS,
+  );
+  modelPickerStates.set(cid, state);
+  return renderProviderPickerCard(state);
+}
+
+function computerMenuForChat(chatId: string | number): TelegramMenuCard {
+  const cid = String(chatId);
+  const gate = checkComputerUseGate(isComputerUseEnabled());
+  const st = computerState();
+  return buildComputerMenuCard({
+    enabled: gate.allowed,
+    sessionLive: st.started,
+    pinned: alwaysComputerChats.has(cid),
+    lastCaptureLabel: st.capture
+      ? `${st.capture.width}x${st.capture.height} (screen ${st.capture.sourceWidth}x${st.capture.sourceHeight})`
+      : undefined,
+  });
+}
+
+function buildStatusText(chatId: string | number): string {
+  const cid = String(chatId);
+  const lines: string[] = [];
+  const autoOn = !shouldRequireApproval({
+    perCommandApproval: PER_COMMAND_APPROVAL,
+    chatId: cid,
+    autoApproveChats,
+    manualApproveChats,
+  });
+  if (autoOn) {
+    lines.push('⚡ Auto-approve ON — commands execute without asking (until /manual_approve or /new).');
+  } else {
+    lines.push('🔒 Manual approval ON — mutating commands ask before running (/approve_all to disable).');
+  }
+  const compGate = checkComputerUseGate(isComputerUseEnabled());
+  lines.push(
+    compGate.allowed
+      ? `🖥️ Desktop control: ON${alwaysComputerChats.has(cid) ? ' (pinned always-on)' : ' (auto-activated on demand)'}`
+      : `🖥️ Desktop control: off (${compGate.reason?.split('.')[0] ?? 'disabled'})`,
+  );
+  const set = runningTasks.get(cid);
+  const waiting = [...pendingApprovals.values()].filter(p => p.chatId === cid);
+  if (set && set.size > 0) {
+    lines.push(`🏃 Running task(s): ${set.size}`);
+    for (const t of set) {
+      const secs = Math.round((Date.now() - t.startedAt) / 1000);
+      const mins = Math.floor(secs / 60);
+      const dur = mins > 0 ? `${mins}m ${secs % 60}s` : `${secs}s`;
+      lines.push(`  • "${t.task}" — running ${dur}`);
+    }
+  } else {
+    lines.push('💤 No task running in this chat.');
+  }
+  if (waiting.length > 0) {
+    lines.push(`⏳ Waiting for your ✅/❌ approval: ${waiting.length}`);
+    for (const p of waiting) lines.push(`  • ${p.command.slice(0, 120)}`);
+    lines.push(`(/approve_all approves these + turns on auto-approve; /stop denies them.)`);
+  }
+  const uptime = process.uptime();
+  const hours = Math.floor(uptime / 3600);
+  const mins = Math.floor((uptime % 3600) / 60);
+  const mem = Math.round(process.memoryUsage().heapUsed / 1024 / 1024);
+  lines.push(
+    ``,
+    `📊 Aura Status`,
+    `Bot: ${botUsername}`,
+    `Model: ${getChatProviderModel(cid)} (${friendlyEffortName(getChatEffort(cid))})`,
+    `Max steps: ${AGENT_MAX_STEPS}`,
+    `Uptime: ${hours}h ${mins}m`,
+    `Memory: ${mem}MB`,
+    `Node: ${process.version}`,
+    `Status: ✅ Active`,
+  );
+  return lines.join('\n');
+}
+
+function stopTasksForChat(chatId: string | number): string {
+  const cid = String(chatId);
+  const denied = flushApprovals(cid, false);
+  const set = runningTasks.get(cid);
+  if (!set || set.size === 0) {
+    return denied > 0
+      ? `⏹ Nothing running — but denied ${denied} stale pending approval(s).`
+      : '⏹ Nothing is running in this chat.';
+  }
+  const lines: string[] = [];
+  for (const t of set) {
+    t.abort.abort();
+    const secs = Math.round((Date.now() - t.startedAt) / 1000);
+    lines.push(`  • "${t.task}" (running ${secs}s)`);
+  }
+  return [
+    `⏹ Stopping ${set.size} task(s):`,
+    ...lines,
+    ...(denied > 0 ? [`Also denied ${denied} pending approval(s).`] : []),
+  ].join('\n');
+}
+
+async function captureAndSendDesktopScreen(chatId: string | number): Promise<string> {
+  if (!isComputerUseEnabled() && ALLOWED_USER_IDS.length > 0 && isAcknowledged()) {
+    if (!process.env[COMPUTER_USE_ENV]) process.env[COMPUTER_USE_ENV] = '1';
+    setComputerUseEnabled(true);
+  }
+  const res = await computerTool({ action: 'screenshot' });
+  if (typeof res === 'string') return `❌ ${res}`;
+  const dataUri = res.images?.[0];
+  const m = dataUri ? /^data:image\/([^;]+);base64,(.*)$/s.exec(dataUri) : null;
+  if (!m) return `❌ Screenshot captured no image data.`;
+  const ext = m[1] === 'jpeg' ? 'jpg' : m[1];
+  const tmp = path.join(os.tmpdir(), `tg-screen-${Date.now()}.${ext}`);
+  try {
+    await fs.promises.writeFile(tmp, Buffer.from(m[2], 'base64'));
+    await sendPhoto(chatId, tmp, `Desktop ${new Date().toLocaleTimeString()}`);
+    return `✅ Desktop screenshot sent.`;
+  } finally {
+    await fs.promises.unlink(tmp).catch(() => {});
+  }
+}
+
+async function resetChatSession(chatId: string | number): Promise<string> {
+  const cid = String(chatId);
+  chatHistory.delete(cid);
+  chatSessionMeta.delete(cid);
+  chatStickyTools.delete(cid);
+  modelPickerStates.delete(cid);
+  const filePath = getSessionFile(cid);
+  await fs.promises.unlink(filePath).catch(() => {});
+  const wasManual = manualApproveChats.delete(cid);
+  autoApproveChats.delete(cid);
+  return [
+    '🗑️ Fresh conversation started! History cleared.',
+    ...(wasManual ? ['⚡ Auto-approve restored to default.'] : []),
+  ].join('\n');
+}
+
+async function handleCallbackQuery(cb: any): Promise<void> {
+  const cbAuthorized = isAuthorized(cb.from?.id);
+  const data: string = cb.data ?? '';
+  const chatId = cb.message?.chat?.id;
+  const messageId: number | undefined = cb.message?.message_id;
+
+  const ack = (note?: string) =>
+    apiPost('answerCallbackQuery', { callback_query_id: cb.id, ...(note ? { text: note } : {}) }).catch(() => {});
+
+  if (!cbAuthorized) {
+    await ack('🚫 Not authorized.');
+    return;
+  }
+
+  // 1. Existing per-command Approve / Deny buttons (`ok:<id>` / `no:<id>`)
+  const apMatch = data.match(/^(ok|no):(.+)$/);
+  if (apMatch) {
+    let note = 'Expired or already handled.';
+    const pending = pendingApprovals.get(apMatch[2]);
+    if (pending) {
+      pendingApprovals.delete(apMatch[2]);
+      const approved = apMatch[1] === 'ok';
+      pending.resolve(approved);
+      note = approved ? '✅ Approved' : '❌ Denied';
+    }
+    await ack(note);
+    if (chatId != null && messageId != null) {
+      await apiPost('editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: `${cb.message?.text ?? ''}\n\n${note}`,
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  if (chatId == null || messageId == null) {
+    await ack();
+    return;
+  }
+  const cid = String(chatId);
+
+  // 2. No-op pagination counter pill
+  if (data === 'mx:noop') {
+    await ack();
+    return;
+  }
+
+  // 3. Top-level menu navigation (`menu:*`)
+  if (data === 'menu:home') {
+    await ack();
+    await editMenuCard(chatId, messageId, mainMenuForChat(chatId));
+    return;
+  }
+  if (data === 'menu:close') {
+    modelPickerStates.delete(cid);
+    await ack('Closed');
+    await editMenuCard(chatId, messageId, { text: '👌 Menu closed. Send /menu anytime.' });
+    return;
+  }
+  if (data === 'menu:model') {
+    await ack();
+    await editMenuCard(chatId, messageId, openModelPickerForChat(chatId));
+    return;
+  }
+  if (data === 'menu:effort') {
+    await ack();
+    await editMenuCard(chatId, messageId, buildEffortMenuCard(getChatEffort(cid), getChatProviderModel(cid)));
+    return;
+  }
+  if (data === 'menu:computer') {
+    await ack();
+    await editMenuCard(chatId, messageId, computerMenuForChat(chatId));
+    return;
+  }
+  if (data === 'menu:approval') {
+    await ack();
+    const autoOn = !shouldRequireApproval({
+      perCommandApproval: PER_COMMAND_APPROVAL,
+      chatId: cid,
+      autoApproveChats,
+      manualApproveChats,
+    });
+    await editMenuCard(chatId, messageId, buildApprovalMenuCard(autoOn));
+    return;
+  }
+  if (data === 'menu:new') {
+    await ack();
+    await editMenuCard(chatId, messageId, buildNewChatConfirmCard(getChatHistory(cid).length));
+    return;
+  }
+  if (data === 'menu:help') {
+    await ack();
+    await editMenuCard(chatId, messageId, buildAllCommandsCard({
+      allowRun: ALLOW_RUN,
+      allowCam: ALLOW_CAM,
+      computerOn: checkComputerUseGate(isComputerUseEnabled()).allowed,
+    }));
+    return;
+  }
+  if (data === 'menu:status') {
+    await ack();
+    await editMenuCard(chatId, messageId, {
+      text: buildStatusText(chatId),
+      reply_markup: {
+        inline_keyboard: [[
+          { text: '🔄 Refresh', callback_data: 'menu:status' },
+          { text: '« Main Menu', callback_data: 'menu:home' },
+        ]],
+      },
+    });
+    return;
+  }
+  if (data === 'menu:stop') {
+    const out = stopTasksForChat(chatId);
+    await ack('Stopped');
+    await editMenuCard(chatId, messageId, {
+      text: out,
+      reply_markup: { inline_keyboard: [[{ text: '« Main Menu', callback_data: 'menu:home' }]] },
+    });
+    return;
+  }
+  if (data === 'menu:screen') {
+    await ack('📸 Taking screenshot…');
+    void (async () => {
+      const stop = typing.start(chatId, 'upload_photo');
+      try {
+        const res = await captureAndSendDesktopScreen(chatId);
+        await stop();
+        if (res.startsWith('❌')) await sendMessage(chatId, res);
+      } catch (e: any) {
+        await stop();
+        await sendMessage(chatId, `❌ Screenshot error: ${e?.message ?? e}`).catch(() => {});
+      }
+    })();
+    return;
+  }
+  if (data === 'menu:cam') {
+    if (!ALLOW_CAM) {
+      await ack('Camera is off');
+      await sendMessage(chatId, '🔒 /cam is off. Set "allow_cam": true in ~/.aura/telegram.json and restart.');
+      return;
+    }
+    await ack('📷 Capturing webcam…');
+    void (async () => {
+      const stop = typing.start(chatId, 'upload_photo');
+      try {
+        await captureAndDeliverCam(chatId);
+        await stop();
+      } catch (e: any) {
+        await stop();
+        await sendMessage(chatId, `❌ Camera error: ${e?.message ?? e}`).catch(() => {});
+      }
+    })();
+    return;
+  }
+
+  // 4. Interactive 3-step Model Picker (`mp:`, `mpv:`, `mm:`, `mg:`, `mc:`, `mb`, `mx`)
+  if (data === 'mx') {
+    modelPickerStates.delete(cid);
+    await ack('Cancelled');
+    await editMenuCard(chatId, messageId, {
+      text: '✖ Model selection cancelled. Send /model or /menu anytime.',
+    });
+    return;
+  }
+  if (data === 'mb' || data.startsWith('mp:') || data.startsWith('mpv:') ||
+      data.startsWith('mm:') || data.startsWith('mg:') || data.startsWith('mc:')) {
+    const state = modelPickerStates.get(cid);
+    if (!state) {
+      await ack('Menu expired — reopening');
+      await editMenuCard(chatId, messageId, openModelPickerForChat(chatId));
+      return;
+    }
+    if (data === 'mb') {
+      await ack();
+      if (state.pendingModelIdx !== undefined) {
+        state.pendingModelIdx = undefined;
+        await editMenuCard(chatId, messageId, renderModelListCard(state));
+      } else {
+        state.selectedProviderIdx = undefined;
+        state.modelPage = 0;
+        await editMenuCard(chatId, messageId, renderProviderPickerCard(state));
+      }
+      return;
+    }
+    if (data.startsWith('mpv:')) {
+      const page = parseInt(data.slice(4), 10);
+      if (Number.isInteger(page)) state.providerPage = page;
+      await ack();
+      await editMenuCard(chatId, messageId, renderProviderPickerCard(state));
+      return;
+    }
+    if (data.startsWith('mp:')) {
+      const idx = parseInt(data.slice(3), 10);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= state.providers.length) {
+        await ack('Invalid provider');
+        return;
+      }
+      state.selectedProviderIdx = idx;
+      state.modelPage = 0;
+      state.pendingModelIdx = undefined;
+      await ack();
+      await editMenuCard(chatId, messageId, renderModelListCard(state));
+      return;
+    }
+    if (data.startsWith('mg:')) {
+      const page = parseInt(data.slice(3), 10);
+      if (Number.isInteger(page)) state.modelPage = page;
+      await ack();
+      await editMenuCard(chatId, messageId, renderModelListCard(state));
+      return;
+    }
+    if (data.startsWith('mm:')) {
+      const idx = parseInt(data.slice(3), 10);
+      const prov = state.providers[state.selectedProviderIdx ?? -1];
+      if (!prov || !Number.isInteger(idx) || idx < 0 || idx >= prov.models.length) {
+        await ack('Invalid model');
+        return;
+      }
+      state.pendingModelIdx = idx;
+      await ack('Tap Approve to confirm');
+      await editMenuCard(chatId, messageId, renderModelConfirmCard(state));
+      return;
+    }
+    if (data.startsWith('mc:')) {
+      const idx = parseInt(data.slice(3), 10);
+      const prov = state.providers[state.selectedProviderIdx ?? -1];
+      const chosen = prov?.models[idx];
+      if (!chosen) {
+        await ack('Selection expired');
+        await editMenuCard(chatId, messageId, openModelPickerForChat(chatId));
+        return;
+      }
+      const effort = getChatEffort(cid);
+      const newProvider = buildChatProvider(chosen.id, effort);
+      chatProviders.set(cid, newProvider);
+      chatModelIds.set(cid, chosen.id);
+      modelPickerStates.delete(cid);
+      console.log(`[${ts()}] 🔄 Chat ${cid} switched model (menu): ${chosen.id} (${newProvider.name}, effort: ${effort ?? 'default'})`);
+      await ack(`✅ Switched to ${chosen.id}`);
+      await editMenuCard(chatId, messageId, {
+        text: [
+          `✅ AI Model Switched!`,
+          ``,
+          `Provider: ${prov.name}`,
+          `Active model: ${chosen.id}`,
+          `Reply speed: ${friendlyEffortName(effort)}`,
+          ``,
+          `Send any message to start chatting with it.`,
+        ].join('\n'),
+        reply_markup: {
+          inline_keyboard: [[
+            { text: '⚡ Reply Speed', callback_data: 'menu:effort' },
+            { text: '« Main Menu', callback_data: 'menu:home' },
+          ]],
+        },
+      });
+      return;
+    }
+  }
+
+  // 5. Effort / Reply Speed buttons (`eff:<level>`)
+  if (data.startsWith('eff:')) {
+    const raw = data.slice(4).trim().toLowerCase();
+    const nextEffort = (raw === 'default' || raw === 'auto') ? undefined : parseEffort(raw);
+    if (raw !== 'default' && raw !== 'auto' && !nextEffort) {
+      await ack('Invalid speed');
+      return;
+    }
+    chatEfforts.set(cid, nextEffort);
+    const model = getChatProviderModel(cid);
+    chatProviders.set(cid, buildChatProvider(model, nextEffort));
+    await ack(`✅ Speed: ${friendlyEffortName(nextEffort)}`);
+    await editMenuCard(chatId, messageId, buildEffortMenuCard(nextEffort, model));
+    return;
+  }
+
+  // 6. Desktop Control toggles (`comp:on` / `comp:off`)
+  if (data === 'comp:on' || data === 'comp:off') {
+    if (data === 'comp:on') {
+      if (!isAcknowledged()) {
+        await ack('Run :compon once in Aura CLI first');
+        return;
+      }
+      if (!process.env[COMPUTER_USE_ENV]) process.env[COMPUTER_USE_ENV] = '1';
+      setComputerUseEnabled(true);
+      alwaysComputerChats.add(cid);
+      await ack('🖥️ Desktop control ON');
+    } else {
+      alwaysComputerChats.delete(cid);
+      chatStickyTools.get(cid)?.delete('computer');
+      await closeComputer();
+      setComputerUseEnabled(false);
+      await ack('🛑 Desktop control OFF');
+    }
+    await editMenuCard(chatId, messageId, computerMenuForChat(chatId));
+    return;
+  }
+
+  // 7. Approval mode toggles (`appr:auto` / `appr:manual`)
+  if (data === 'appr:auto' || data === 'appr:manual') {
+    if (data === 'appr:auto') {
+      autoApproveChats.add(cid);
+      manualApproveChats.delete(cid);
+      flushApprovals(cid, true);
+      await ack('⚡ Auto-approve ON');
+    } else {
+      manualApproveChats.add(cid);
+      autoApproveChats.delete(cid);
+      await ack('🔒 Ask before changes ON');
+    }
+    await editMenuCard(chatId, messageId, buildApprovalMenuCard(data === 'appr:auto'));
+    return;
+  }
+
+  // 8. Confirmed New Chat (`new:confirm`)
+  if (data === 'new:confirm') {
+    const out = await resetChatSession(chatId);
+    await ack('🆕 New chat started');
+    await editMenuCard(chatId, messageId, {
+      text: out,
+      reply_markup: { inline_keyboard: [[{ text: '« Main Menu', callback_data: 'menu:home' }]] },
+    });
+    return;
+  }
+
+  await ack();
+}
+
+async function handleCommand(
+  chatId: number,
+  text: string,
+  from: string,
+  incomingImages?: string[],
+): Promise<CommandReply> {
+  // Strip Telegram's optional `@BotUsername` suffix on slash commands
+  // (e.g. `/menu@AuraGazelle_bot` -> `/menu`).
+  const normalized = text.trim().replace(/^(\/[a-zA-Z0-9_-]+)@[a-zA-Z0-9_]+(?=\s|$)/, '$1');
+  const lower = normalized.toLowerCase();
+
+  if (lower === '/start' || lower === '/menu') {
+    return mainMenuForChat(chatId);
+  }
+
+  if (lower === '/help') {
+    return buildAllCommandsCard({
+      allowRun: ALLOW_RUN,
+      allowCam: ALLOW_CAM,
+      computerOn: checkComputerUseGate(isComputerUseEnabled()).allowed,
+    });
   }
 
   if (lower === '/ping') return '🏓 Pong! Aura je živa i radi.';
 
-  // ── /status — what's running in THIS chat, then bot health ───────────────
-  // Pairs with /stop and /approve-all: when a task runs unattended for a
-  // while, this shows what it is, how long it's been going, and whether it's
-  // blocked waiting on an approval tap. The bot-health block that /status
-  // always showed follows below the live-task section.
   if (lower === '/status') {
-    const lines: string[] = [];
-    if (autoApproveChats.has(String(chatId)) || !PER_COMMAND_APPROVAL && !manualApproveChats.has(String(chatId))) {
-      lines.push('⚡ Auto-approve ON — commands execute without asking (until /new).');
-    }
-    const set = runningTasks.get(String(chatId));
-    const waiting = [...pendingApprovals.values()].filter(p => p.chatId === String(chatId));
-    if (set && set.size > 0) {
-      lines.push(`🏃 Running task(s): ${set.size}`);
-      for (const t of set) {
-        const secs = Math.round((Date.now() - t.startedAt) / 1000);
-        const mins = Math.floor(secs / 60);
-        const dur = mins > 0 ? `${mins}m ${secs % 60}s` : `${secs}s`;
-        lines.push(`  • "${t.task}" — running ${dur}`);
-      }
-    } else {
-      lines.push('💤 No task running in this chat.');
-    }
-    if (waiting.length > 0) {
-      lines.push(`⏳ Waiting for your ✅/❌ approval: ${waiting.length}`);
-      for (const p of waiting) lines.push(`  • ${p.command.slice(0, 120)}`);
-      lines.push(`(/approve-all approves these + turns on auto-approve until /new; /stop denies them.)`);
-    }
-    const uptime = process.uptime();
-    const hours = Math.floor(uptime / 3600);
-    const mins = Math.floor((uptime % 3600) / 60);
-    const mem = Math.round(process.memoryUsage().heapUsed / 1024 / 1024);
-    lines.push(
-      ``,
-      `📊 Aura Status`,
-      `Uptime: ${hours}h ${mins}m`,
-      `Memory: ${mem}MB`,
-      `Node: ${process.version}`,
-      `Bot: @Aura_Code_bot`,
-      `Status: ✅ Active`,
-    );
-    return lines.join('\n');
+    return {
+      text: buildStatusText(chatId),
+      reply_markup: {
+        inline_keyboard: [[
+          { text: '🔄 Refresh', callback_data: 'menu:status' },
+          { text: '🎛️ Open Menu', callback_data: 'menu:home' },
+        ]],
+      },
+    };
   }
 
-  // ── /stop — abort the running task(s) for THIS chat ──────────────────────
-  // Same semantics as the CLI's Esc/:stop abort: the agentic loop checks the
-  // signal between steps and races it against in-flight LLM calls. Pending
-  // approval prompts are denied so awaited steps unblock instead of hanging
-  // until their 5-minute timeout.
   if (lower === '/stop') {
-    const denied = flushApprovals(String(chatId), false);
-    const set = runningTasks.get(String(chatId));
-    if (!set || set.size === 0) {
-      return denied > 0
-        ? `⏹ Nothing running — but denied ${denied} stale pending approval(s).`
-        : '⏹ Nothing is running in this chat.';
-    }
-    const lines: string[] = [];
-    for (const t of set) {
-      t.abort.abort();
-      const secs = Math.round((Date.now() - t.startedAt) / 1000);
-      lines.push(`  • "${t.task}" (running ${secs}s)`);
-    }
-    return [
-      `⏹ Stopping ${set.size} task(s):`,
-      ...lines,
-      ...(denied > 0 ? [`Also denied ${denied} pending approval(s).`] : []),
-      `Note: a shell command already executing finishes its (≤30s) run; nothing further happens after it.`,
-    ].join('\n');
+    return stopTasksForChat(chatId);
   }
 
-  // ── /approve-all — auto-approve mode until /new ───────────────────────────
-  // ⚠️ Trust escalation: approves everything currently waiting AND every
-  // future command — including destructive operations, sight unseen — until
-  // /new (or /clear) resets the session. Same semantics as the TUI's
-  // accept-all mode.
-  if (lower === '/approve-all') {
+  // ── /approve-all (also accepts `/approve all`, `/approve_all`) ───────────
+  if (lower === '/approve-all' || lower === '/approve all' || lower === '/approve_all') {
     autoApproveChats.add(String(chatId));
     manualApproveChats.delete(String(chatId));
     const n = flushApprovals(String(chatId), true);
     return [
-      `⚡ Auto-approve ON — all commands execute without asking, including destructive ones.`,
+      `⚡ Auto-approve ON — commands execute without asking.`,
       ...(n > 0 ? [`Approved ${n} pending confirmation(s) that were waiting.`] : []),
-      `This is the default. /manual-approve puts the tap-per-command prompts back.`,
-      `Catastrophic commands (rm -rf /, disk wipes) stay refused either way.`,
+      `Use /manual_approve to put tap-per-command prompts back. Catastrophic commands stay refused.`,
     ].join('\n');
   }
 
-  // ── /manual-approve — the inverse of /approve-all, now that auto is default ─
-  if (lower === '/manual-approve') {
+  // ── /manual-approve (also accepts `/manual approve`, `/manual_approve`) ──
+  if (lower === '/manual-approve' || lower === '/manual approve' || lower === '/manual_approve') {
     manualApproveChats.add(String(chatId));
     autoApproveChats.delete(String(chatId));
     return [
       `🔒 Manual approval ON — I'll ask before each command that changes anything.`,
-      `/approve-all turns it back off.`,
+      `/approve_all turns it back off.`,
     ].join('\n');
+  }
+
+  // ── /effort — dial reasoning speed/depth for this chat ───────────────────
+  if (lower === '/effort' || lower.startsWith('/effort ')) {
+    const arg = normalized.slice('/effort'.length).trim().toLowerCase();
+    if (!arg) {
+      return buildEffortMenuCard(getChatEffort(String(chatId)), getChatProviderModel(String(chatId)));
+    }
+    const cid = String(chatId);
+    const nextEffort = (arg === 'default' || arg === 'auto') ? undefined : parseEffort(arg);
+    if (arg !== 'default' && arg !== 'auto' && !nextEffort) {
+      return `❌ Unknown effort "${arg}". Use one of: ${EFFORT_LEVELS.join(', ')}, default (or just send /effort for tap buttons)`;
+    }
+    chatEfforts.set(cid, nextEffort);
+    const model = getChatProviderModel(cid);
+    chatProviders.set(cid, buildChatProvider(model, nextEffort));
+    return `✅ Reply speed set to ${friendlyEffortName(nextEffort)} for ${model}.`;
+  }
+
+  // ── /screen (/screenshot) — instant desktop screenshot to Telegram ───────
+  if (lower === '/screen' || lower === '/screenshot') {
+    return await captureAndSendDesktopScreen(chatId);
+  }
+
+  // ── /computer [on|off|status] — toggle desktop GUI control ───────────────
+  if (lower === '/computer' || lower.startsWith('/computer ')) {
+    const arg = normalized.slice('/computer'.length).trim().toLowerCase();
+    const cid = String(chatId);
+    if (!arg || arg === 'status') {
+      return computerMenuForChat(chatId);
+    }
+    if (arg === 'on') {
+      if (!isAcknowledged()) {
+        return `⚠️ Computer use has not been acknowledged on this PC yet. Run \`:compon\` once in Aura CLI to accept the disclosure.`;
+      }
+      if (!process.env[COMPUTER_USE_ENV]) process.env[COMPUTER_USE_ENV] = '1';
+      setComputerUseEnabled(true);
+      alwaysComputerChats.add(cid);
+      return computerMenuForChat(chatId);
+    }
+    if (arg === 'off') {
+      alwaysComputerChats.delete(cid);
+      chatStickyTools.get(cid)?.delete('computer');
+      await closeComputer();
+      setComputerUseEnabled(false);
+      return computerMenuForChat(chatId);
+    }
+    return computerMenuForChat(chatId);
   }
 
   if (lower === '/time') return `🕐 ${new Date().toLocaleString('sr-RS', { timeZone: 'Europe/Belgrade' })}`;
 
-  // ── /provider — switch AI model for this chat ─────────────────────────────
+  // ── /provider · /model · /models — interactive tap picker or direct switch ─
   if (lower === '/provider' || lower.startsWith('/provider ') ||
       lower === '/model' || lower.startsWith('/model ') ||
       lower === '/models' || lower.startsWith('/models ')) {
-    // '/model' is the natural spelling; '/models' takes an optional scope.
-    // Slicing by the matched prefix keeps '/model x' and '/provider x' honest
-    // about where the model id starts (the old hard-coded slice(9) only ever
-    // lined up for '/provider').
     const prefix = lower.split(' ')[0];
-    const arg = text.slice(prefix.length).trim();
-    // 'all' asks for EVERY configured model, not just the curated families.
+    const arg = normalized.slice(prefix.length).trim();
     const showAll = /^all$/i.test(arg);
     const modelArg = showAll ? '' : arg;
 
-    // No argument: list current + available configured models
-    if (!modelArg) {
+    // No argument: open the interactive 3-step tap-button picker (Provider -> Model -> Approve)!
+    if (!modelArg && !showAll) {
+      return openModelPickerForChat(chatId);
+    }
+
+    // `/models all`: full text inventory + button to open the interactive picker
+    if (showAll) {
       const currentProvider = chatProviders.get(String(chatId));
-      const currentModel = currentProvider ? currentProvider.name : DEFAULT_CHAT_MODEL;
-      const configured = getAllModels().filter(m => isModelConfigured(m.id));
-
-      // Curated, and grouped by provider. Aura knows 135 models across ~28
-      // providers; listing every configured one put ~57 undifferentiated lines
-      // in a chat message, most of them for providers nobody here uses. These
-      // are the families that get used, in the order they get reached for.
-      // Ollama/Local entries report themselves as configured without any key
-      // (isModelConfigured returns true for local prefixes), but listing models
-      // whose server is not actually running just leads to failed switches.
-      const live = configured.filter(m => !LOCAL_ONLY_PROVIDERS.includes(m.provider));
-      // Fall back to the full list rather than an empty one: a bot with keys
-      // for something unlisted should still be switchable.
-      const featured = live.filter(m => TELEGRAM_PROVIDERS.includes(m.provider));
-      // '/models all' drops the curation and shows every family we hold a key
-      // for — the full inventory, grouped, one message per chunk.
-      const shown = showAll ? live : (featured.length > 0 ? featured : live);
-
+      const currentModel = currentProvider ? `${getChatProviderModel(String(chatId))} (${currentProvider.name})` : DEFAULT_CHAT_MODEL;
+      const live = getConfiguredLiveModels();
       const lines: string[] = [`🤖 Current: ${currentModel}`, ``];
-
-      // Curated order first, then whatever families curation left out — so
-      // 'all' still leads with the everyday ones instead of an alphabet soup.
-      const order = featured.length > 0
-        ? [...TELEGRAM_PROVIDERS, ...[...new Set(shown.map(m => m.provider))].filter(p => !TELEGRAM_PROVIDERS.includes(p))]
-        : [...new Set(shown.map(m => m.provider))];
-
+      const order = [
+        ...TELEGRAM_PROVIDERS,
+        ...[...new Set(live.map(m => m.provider))].filter(p => !TELEGRAM_PROVIDERS.includes(p)),
+      ];
       for (const providerName of order) {
-        const models = shown.filter(m => m.provider === providerName);
+        const models = live.filter(m => m.provider === providerName);
         if (models.length === 0) continue;
-        // Free tiers lead each family — the ones worth reaching for first.
-        // Speed strings carry the marker ('free', 'fast · free', …).
         const sorted = [
           ...models.filter(m => /free/i.test(m.speed)),
           ...models.filter(m => !/free/i.test(m.speed)),
@@ -1621,29 +2172,30 @@ async function handleCommand(chatId: number, text: string, from: string): Promis
         for (const m of sorted) lines.push(`  • ${m.id} (${m.speed})`);
         lines.push(``);
       }
-
-      if (!showAll && featured.length > 0 && live.length > featured.length) {
-        lines.push(`${live.length - featured.length} more configured elsewhere — /models all lists them all.`);
-      }
-      lines.push(`💡 /model <model_id> to switch (this chat only) · ${live.length} model${live.length === 1 ? '' : 's'} with keys`);
-      return lines.join('\n');
+      lines.push(`💡 Tap below to pick with buttons, or send /model <model_id> · ${live.length} model${live.length === 1 ? '' : 's'} with keys`);
+      return {
+        text: lines.join('\n'),
+        reply_markup: { inline_keyboard: [[{ text: '🤖 Open Button Picker', callback_data: 'menu:model' }]] },
+      };
     }
 
-    // With argument: switch to that model
     const newModel = modelArg;
     if (!isModelConfigured(newModel)) {
-      return `❌ Model not configured or missing API key: ${newModel}\n\n💡 Use /models to see available models.`;
+      return {
+        text: `❌ Model not configured or missing API key: ${newModel}\n\nTap below to pick from available models:`,
+        reply_markup: { inline_keyboard: [[{ text: '🤖 Choose AI Model', callback_data: 'menu:model' }]] },
+      };
     }
 
-    // Detect cost tier for hint
     const isPremium = /opus|claude-sonnet-4-5|gpt-4/i.test(newModel);
     const tierHint = isPremium ? ` ⚠️ Premium tier (higher cost)` : '';
 
-    const newProvider = createProvider({ model: newModel, temperature: 0.7, maxTokens: CHAT_MAX_TOKENS });
+    const effort = getChatEffort(String(chatId));
+    const newProvider = buildChatProvider(newModel, effort);
     chatProviders.set(String(chatId), newProvider);
     chatModelIds.set(String(chatId), newModel);
 
-    console.log(`[${ts()}] 🔄 Chat ${chatId} switched model: ${newModel} (${newProvider.name})`);
+    console.log(`[${ts()}] 🔄 Chat ${chatId} switched model: ${newModel} (${newProvider.name}, effort: ${effort ?? 'default'})`);
     return `✅ Switched to ${newModel}${tierHint}`;
   }
 
@@ -1655,22 +2207,20 @@ async function handleCommand(chatId: number, text: string, from: string): Promis
       `Karakter: Precizna, carska, self-aware`,
       `Moto: "I don't try. I verify."`,
       `Builder: Dušan Milosavljević`,
-      `Alati: 22`,
-      `Testovi: 838+ passing`,
       `Verzija: v${pkg.version} (Aura)`,
     ].join('\n');
   }
 
   if (lower === '/tools') {
     return [
-      `🔧 Dostupni alati:`,
+      `🔧 Available PC & Agent Tools:`,
       ``,
-      `📁 /ls <dir> — lista direktorijuma`,
-      `📄 /read <file> — čitanje fajla`,
-      `🔍 /search <pattern> — pretraga koda`,
-      `⚡ /run <cmd> — shell komanda`,
-      `🌿 /git — git status`,
-      `🧠 /memory — pregled memorije`,
+      `⚡ Shell & System: run (async + abortable), /run, /git`,
+      `📁 Files & Code: read_file (incl. PDFs), edit_file, write_file, list_dir, search_code, /ls, /read, /search, /find`,
+      `🖥️ Desktop GUI: computer (screenshot, click, drag, type, key, scroll), /screen, /computer`,
+      `🖼️ Vision & Media: image_read (vision + OCR), send, /sendfile, cam, /cam`,
+      `🌐 Web: search (Brave/Tavily/DDG), web_fetch`,
+      `📋 Desktop utilities: clipboard, notify, skills, /memory`,
     ].join('\n');
   }
 
@@ -1678,19 +2228,19 @@ async function handleCommand(chatId: number, text: string, from: string): Promis
 
   if (lower.startsWith('/ls')) {
     const dir = text.slice(3).trim() || '.';
-    return `📁 ${dir}:\n${listDirTool(dir)}`;
+    return `📁 ${dir}:\n${await listDirTool(dir)}`;
   }
 
   if (lower.startsWith('/read')) {
     const file = text.slice(5).trim();
     if (!file) return '❌ Usage: /read <file>';
-    return readFileTool(file);
+    return await readFileTool(file);
   }
 
   if (lower.startsWith('/search')) {
     const pattern = text.slice(7).trim();
     if (!pattern) return '❌ Usage: /search <pattern>';
-    return `🔍 Results for "${pattern}":\n${searchCodeTool(pattern)}`;
+    return `🔍 Results for "${pattern}":\n${await searchCodeTool(pattern)}`;
   }
 
   if (lower.startsWith('/run')) {
@@ -1701,15 +2251,12 @@ async function handleCommand(chatId: number, text: string, from: string): Promis
     if (isCatastrophic(cmd)) {
       return '🚫 Blocked: extremely dangerous command detected. This would destroy your system.';
     }
-    // Mutating commands need an explicit ✅ approval; read-only run immediately.
     if (!isReadOnlyCommand(cmd)) {
       const approved = await requestApproval(chatId, 'this command', cmd);
       if (!approved) return '❌ Denied — command not run.';
     }
 
     const result = await execShell(cmd);
-    // Both streams, labelled — a command that writes one byte to stdout used to
-    // hide its entire stderr, which is where git/ffmpeg put the actual error.
     return `⚡ ${cmd}\n${result.code === 0 ? '✅' : '❌'} ` +
       formatExecResult(result, USER_OUTPUT_MAX_CHARS);
   }
@@ -1723,12 +2270,12 @@ async function handleCommand(chatId: number, text: string, from: string): Promis
     const memDir = auraPath('memory');
     if (!fs.existsSync(memDir)) return '🧠 Nema memorije.';
     try {
-      const files = fs.readdirSync(memDir).filter(f => f.endsWith('.json'));
+      const files = (await fs.promises.readdir(memDir)).filter(f => f.endsWith('.json'));
       if (files.length === 0) return '🧠 Memorija prazna.';
-      const lines = files.map(f => {
-        const data = JSON.parse(fs.readFileSync(path.join(memDir, f), 'utf8'));
+      const lines = await Promise.all(files.map(async f => {
+        const data = JSON.parse(await fs.promises.readFile(path.join(memDir, f), 'utf8'));
         return `📁 ${f.replace('.json', '')}: ${Object.keys(data).length} ključeva`;
-      });
+      }));
       return `🧠 Memorija:\n${lines.join('\n')}`;
     } catch {
       return '🧠 Greška pri čitanju memorije.';
@@ -1738,7 +2285,7 @@ async function handleCommand(chatId: number, text: string, from: string): Promis
   if (lower === '/history' || lower.startsWith('/history')) {
     const history = getChatHistory(String(chatId));
     if (history.length === 0) return '📜 Nema istorije razgovora. Započni razgovor i ja ću ga pamtiti!';
-    const lines = history.slice(-10).map((m, i) => {
+    const lines = history.slice(-10).map((m) => {
       const role = m.role === 'user' ? '👤 Ti' : '🤖 Aura';
       const content = (m.role === 'tool_result') ? '[alat]' : (typeof m.content === 'string' ? m.content.slice(0, 100) : '[non-text]');
       return `${role}: ${content}${content.length >= 100 ? '...' : ''}`;
@@ -1747,17 +2294,7 @@ async function handleCommand(chatId: number, text: string, from: string): Promis
   }
 
   if (lower === '/clear' || lower === '/new') {
-    chatHistory.delete(String(chatId));
-    const filePath = getSessionFile(String(chatId));
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-    }
-    const wasAuto = autoApproveChats.delete(String(chatId));
-    manualApproveChats.delete(String(chatId));
-    return [
-      '🗑️ Istorija razgovora obrisana. Možemo početi iz početka!',
-      ...(wasAuto ? ['🔒 Auto-approve isključen — komande opet traže potvrdu.'] : []),
-    ].join('\n');
+    return await resetChatSession(chatId);
   }
 
   // ── File sending from PC ─────────────────────────────────────────────────────
@@ -1766,22 +2303,18 @@ async function handleCommand(chatId: number, text: string, from: string): Promis
     const filePath = text.startsWith('/sendfile ') ? text.slice(9).trim() : text.slice(5).trim();
     if (!filePath) return '❌ Usage: /sendfile <path> or /send <path>';
 
-    const resolved = path.isAbsolute(filePath) ? filePath : path.join(DEFAULT_CWD, filePath);
+    const resolved = resolveComputerPath(filePath, DEFAULT_CWD);
     if (isSecretPath(resolved)) return `🔒 ${filePath} holds credentials; not sent over Telegram.`;
     if (!fs.existsSync(resolved)) {
       return `❌ File not found: ${filePath}`;
     }
 
     try {
-      const stats = fs.statSync(resolved);
+      const stats = await fs.promises.stat(resolved);
       const sizeMB = (stats.size / 1024 / 1024).toFixed(2);
       await sendMessage(chatId, `📤 Sending file: ${path.basename(resolved)} (${sizeMB}MB)`);
-      const ext = path.extname(resolved).toLowerCase();
-      if (['.jpg', '.jpeg', '.png', '.gif', '.webp'].includes(ext)) {
-        await sendPhoto(chatId, resolved);
-      } else {
-        await sendLocalFile(chatId, resolved);
-      }
+      typing.pulse(chatId);
+      await deliverFileToChat(chatId, resolved);
       return `✅ File sent: ${path.basename(resolved)}`;
     } catch (e: any) {
       return `❌ Error sending file: ${e.message}`;
@@ -1793,10 +2326,7 @@ async function handleCommand(chatId: number, text: string, from: string): Promis
     if (!ALLOW_CAM) return '🔒 /cam is off. To allow webcam snapshots over Telegram, set "allow_cam": true in ~/.aura/telegram.json and restart the bot.';
     const device = text.split(/\s+/)[1] || '/dev/video0';
     try {
-      await sendMessage(chatId, '📷 Capturing snapshot…');
-      const shot = captureWebcam(device);
-      await sendPhoto(chatId, shot, `Snapshot ${new Date().toLocaleString()}`);
-      try { fs.unlinkSync(shot); } catch {}
+      await captureAndDeliverCam(chatId, device);
       return '✅ Snapshot sent.';
     } catch (e: any) {
       return `❌ Camera error: ${e.message}`;
@@ -1809,21 +2339,27 @@ async function handleCommand(chatId: number, text: string, from: string): Promis
 
     try {
       const searchDir = DEFAULT_CWD;
-      // argv: the pattern is one -name value, never shell text
-      const result = run('find', [searchDir, '-name', `*${pattern}*`, '-type', 'f'], { timeoutMs: 30_000 });
-      const files = result.stdout.trim().split('\n').filter(f => f && !isSecretPath(f)).slice(0, 20);
+      const { stdout } = await execFileAsync('find', [searchDir, '-name', `*${pattern}*`, '-type', 'f'], {
+        timeout: 30_000,
+        maxBuffer: 2 * 1024 * 1024,
+      }).catch((err: any) => ({ stdout: String(err?.stdout ?? '') }));
+      const files = stdout.trim().split('\n').filter(f => f && !isSecretPath(f)).slice(0, 20);
 
       if (files.length === 0 || files[0] === '') {
         return `🔍 No files found matching "${pattern}"`;
       }
 
-      const lines = files.map(f => {
+      const lines = await Promise.all(files.map(async f => {
         const name = path.basename(f);
         const rel = path.relative(DEFAULT_CWD, f);
-        const stats = fs.statSync(f);
-        const size = (stats.size / 1024).toFixed(1) + 'KB';
-        return `📄 ${name} (${size})\n   ${rel}`;
-      });
+        try {
+          const stats = await fs.promises.stat(f);
+          const size = (stats.size / 1024).toFixed(1) + 'KB';
+          return `📄 ${name} (${size})\n   ${rel}`;
+        } catch {
+          return `📄 ${name}\n   ${rel}`;
+        }
+      }));
 
       return `🔍 Found ${files.length} file(s):\n${lines.join('\n')}\n\n💡 Use /sendfile <path> to get any file`;
     } catch (e: any) {
@@ -1841,22 +2377,43 @@ async function handleCommand(chatId: number, text: string, from: string): Promis
     }
     const dir = text.slice(4).trim();
     if (!fs.existsSync(dir)) return `❌ Directory not found: ${dir}`;
-    // Note: changing DEFAULT_CWD would require restarting, so just show info
     return `💡 To change working directory, restart bot with HOME set or use absolute paths`;
   }
 
   // Default: try to interpret as a shell command if it looks like one
-  if (isDirectShellText(lower)) {
+  if (isDirectShellText(lower) && !incomingImages?.length) {
     const result = await execShell(text);
     return `⚡ ${text}\n${formatExecResult(result, USER_OUTPUT_MAX_CHARS)}`;
   }
 
-  // Everything else → the agentic LLM. It decides for itself when to run a
-  // command (via `RUN:`), so we no longer keyword-match "send/find/run/search"
-  // in free text. Those greedy matchers hijacked normal conversation — e.g. a
-  // message that merely contained "find" or "search" got treated as a file
-  // search ("No files found matching …"). Explicit /-commands still work above.
-  return await chatWithLLM(String(chatId), text, from);
+  return await chatWithLLM(String(chatId), text, from, incomingImages);
+}
+
+/** Read a downloaded local image file and return a compact base64 data URI for vision. */
+async function fileToVisionDataUri(filePath: string): Promise<string | null> {
+  try {
+    let buf = await fs.promises.readFile(filePath);
+    let mime = sniffImage(buf);
+    if (!mime) return null;
+    if (buf.length > 480_000) {
+      const tmp = path.join(os.tmpdir(), `tg-vision-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.jpg`);
+      try {
+        await execFileAsync('ffmpeg', [
+          '-y', '-i', filePath,
+          '-vf', 'scale=min(1280\\,iw):-2',
+          '-q:v', '5',
+          tmp,
+        ], { timeout: 15_000 });
+        buf = await fs.promises.readFile(tmp);
+        mime = 'image/jpeg';
+      } finally {
+        await fs.promises.unlink(tmp).catch(() => {});
+      }
+    }
+    return `data:${mime};base64,${buf.toString('base64')}`;
+  } catch {
+    return null;
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1877,36 +2434,28 @@ async function poll(): Promise<void> {
 
   console.log(`[${ts()}] 💎 Aura Telegram Bot started`);
   console.log(`   Lock: ${LOCK_FILE()} (pid ${process.pid})`);
-  // Resolve identity from the token instead of hardcoding it — this token has
-  // been shared with another bot before, so a banner naming the wrong bot makes
-  // "did the right bot start?" unanswerable from the log alone.
-  let who = '(unknown — getMe failed)';
   try {
-    who = `@${(await apiPost('getMe')).username}`;
+    botUsername = `@${(await apiPost('getMe')).username}`;
   } catch (e: any) {
+    botUsername = '(unknown — getMe failed)';
     console.error(`[${ts()}]   ⚠️ getMe failed: ${e.message}`);
   }
-  console.log(`   Bot: ${who}`);
-  // Whether a stranger can reach a shell on this PC is the single most
-  // important fact about a given start, so it goes in the banner rather than
-  // being inferred from the config file.
-  // Dušan's resting state is approve-all, so the banner has to name the real
-  // gate: WHO can reach the bot, and whether commands prompt.
+  console.log(`   Bot: ${botUsername}`);
   const gate = PER_COMMAND_APPROVAL
     ? 'per-command approval ON (TELEGRAM_REQUIRE_APPROVAL=1)'
     : 'approve-all by default — commands run without asking';
+  const compGate = checkComputerUseGate(isComputerUseEnabled());
   console.log(`   Auth: ${ALLOWED_USER_IDS.length > 0
     ? `${ALLOWED_USER_IDS.length} allowed user id(s) · ${gate}`
     : '🔒 NO ALLOWLIST — answers no one; the first message gets its sender ID for pairing'}`
-    + ` · /run ${ALLOW_RUN ? 'ON' : 'off'} · /cam ${ALLOW_CAM ? 'ON' : 'off'}`);
+    + ` · /run ${ALLOW_RUN ? 'ON' : 'off'} · /cam ${ALLOW_CAM ? 'ON' : 'off'} · computer ${compGate.allowed ? 'ON' : 'off'}`);
+  console.log(`   Model: ${DEFAULT_CHAT_MODEL} (effort: ${DEFAULT_REASONING_EFFORT ?? 'default'}, max_steps: ${AGENT_MAX_STEPS})`);
   console.log(`   Offset: ${offset}`);
-  console.log(`   Long-polling Telegram (30s)…`);
+  console.log(`   Long-polling Telegram (30s, dedicated poll socket + 16 API sockets)…`);
   console.log('');
 
-
-  // Load chat history from disk on startup — enables conversation continuity across restarts
   await initializeChatHistory();
-  // Delete any webhook on startup — webhooks and getUpdates conflict (409)
+  await registerCommandMenu();
   try {
     await apiPost('deleteWebhook', { drop_pending_updates: false });
     console.log(`[${ts()}]   Webhook cleared (polling mode)`);
@@ -1914,7 +2463,6 @@ async function poll(): Promise<void> {
     console.error(`[${ts()}]   ⚠️ Webhook clear error: ${e.message}`);
   }
 
-  // Clear old updates on first run
   if (offset === 0) {
     try {
       const updates = await apiGet('getUpdates', { offset: '0', limit: '100' });
@@ -1937,17 +2485,23 @@ async function poll(): Promise<void> {
     try {
       const updates = await apiGet('getUpdates', {
         offset: String(offset),
-        limit: '1',
-        timeout: '30', // long-poll up to 30s — reduces API calls
-      });
+        limit: '100',
+        timeout: '30', // long-poll up to 30s on dedicated pollAgent
+      }, { longPoll: true });
+
+      // If startup getMe or setMyCommands failed (e.g. DNS not ready at boot), retry once connected.
+      if (botUsername.startsWith('(unknown')) {
+        void apiPost('getMe').then(me => {
+          if (me?.username) botUsername = `@${me.username}`;
+        }).catch(() => {});
+      }
+      if (!commandMenuRegistered) {
+        void registerCommandMenu();
+      }
 
       consecutiveErrors = 0;
 
       for (const update of updates) {
-        // Advance the in-memory offset immediately so the long-poll moves on
-        // (an approval tap must be fetchable while its handler waits). The
-        // DURABLE offset is written by persistWatermark() below, which never
-        // runs ahead of work still in flight.
         offset = update.update_id + 1;
         highestSeenUpdateId = Math.max(highestSeenUpdateId, update.update_id);
 
@@ -1956,33 +2510,14 @@ async function poll(): Promise<void> {
           continue;
         }
 
-        // Approval button taps (✅/❌) arrive as callback_query, not messages.
+        // Inline button taps (menus, model picker, speed picker, approvals) arrive as callback_query.
         const cb = update.callback_query;
         if (cb) {
-          const cbAuthorized = isAuthorized(cb.from?.id);
-          const data: string = cb.data ?? '';
-          const m = data.match(/^(ok|no):(.+)$/);
-          let note = 'Expired or already handled.';
-          if (cbAuthorized && m) {
-            const pending = pendingApprovals.get(m[2]);
-            if (pending) {
-              pendingApprovals.delete(m[2]);
-              const approved = m[1] === 'ok';
-              pending.resolve(approved);
-              note = approved ? '✅ Approved' : '❌ Denied';
-            }
-          } else if (!cbAuthorized) {
-            note = '🚫 Not authorized.';
-          }
-          // Acknowledge the tap (removes the spinner) and update the message.
-          try { await apiPost('answerCallbackQuery', { callback_query_id: cb.id, text: note }); } catch { /* ignore */ }
           try {
-            await apiPost('editMessageText', {
-              chat_id: cb.message?.chat?.id,
-              message_id: cb.message?.message_id,
-              text: `${cb.message?.text ?? ''}\n\n${note}`,
-            });
-          } catch { /* ignore */ }
+            await handleCallbackQuery(cb);
+          } catch (e: any) {
+            console.error(`[${ts()}] ⚠️ Callback error: ${e?.message ?? e}`);
+          }
           persistWatermark();
           continue;
         }
@@ -1993,8 +2528,6 @@ async function poll(): Promise<void> {
         const chatId = msg.chat.id;
         const from = msg.from?.first_name ?? msg.from?.username ?? 'unknown';
 
-        // AUTH GATE — refuse anyone not on the allowlist. The bot controls the
-        // PC, so this is the primary security boundary.
         if (!isAuthorized(msg.from?.id)) {
           console.error(`[${ts()}] 🚫 Unauthorized ${from} (id ${msg.from?.id}) — refused: ${(msg.text ?? '(non-text)').slice(0, 60)}`);
           try { await sendMessage(chatId, refusalFor(msg.from?.id)); } catch { /* ignore */ }
@@ -2002,87 +2535,127 @@ async function poll(): Promise<void> {
           continue;
         }
 
-        // Handle the message WITHOUT blocking the poll loop. A command may wait
-        // on an approval tap (requestApproval), and that tap arrives as a later
-        // update — if we awaited the handler here, the loop couldn't fetch it
-        // (deadlock). So process each message as a detached task; the loop keeps
-        // polling and can deliver the callback that unblocks it.
-        //
-        // Detached does NOT mean the message can be lost: the id is registered
-        // as in-flight, and the durable offset watermark stays behind it until
-        // the handler finishes, so a crash replays this update on restart.
         const inFlightId = update.update_id;
         inFlightUpdateIds.add(inFlightId);
         persistWatermark();
         void (async () => {
+          // Activate Telegram's "typing…" animation immediately upon receiving
+          // the message and keep it refreshed continuously (every 4s) across
+          // voice transcription, media download, LLM thinking, and all tool
+          // steps until right before we deliver the final reply.
+          const stopTyping = typing.start(chatId, 'typing');
           try {
-            let text: string = msg.text ?? '';
+            let text: string = msg.text ?? msg.caption ?? '';
             let cameFromVoice = false;
+            const incomingImages: string[] = [];
+
             const voice = msg.voice || msg.audio;
             if (!text && voice?.file_id) {
               cameFromVoice = true;
               const audioPath = await downloadTelegramFile(voice.file_id);
               text = await transcribeFile(audioPath);
-              try { fs.unlinkSync(audioPath); } catch {}
+              await fs.promises.unlink(audioPath).catch(() => {});
               console.log(`[${ts()}] 🎤 [${from}] (voice): ${text}`);
-              if (text) await sendMessage(chatId, `🎤 “${text}”`);
+              if (text) {
+                await sendMessage(chatId, `🎤 “${text}”`);
+                // Telegram clears typing when we send the echo; restore immediately.
+                typing.pulse(chatId);
+              }
             }
+
+            // Support incoming photos (attach directly for vision + keep local path for tools/OCR).
+            if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+              const best = msg.photo[msg.photo.length - 1];
+              if (best?.file_id) {
+                const imgPath = await downloadTelegramFile(best.file_id, `photo-${msg.message_id || Date.now()}.jpg`);
+                const dataUri = await fileToVisionDataUri(imgPath);
+                if (dataUri) incomingImages.push(dataUri);
+                const note = `[User sent photo saved at: ${imgPath}]`;
+                text = text ? `${text}\n${note}` : `Please inspect this photo.\n${note}`;
+                // Clean up temp file after 15m so follow-up commands can still read/OCR it.
+                const cleanup = setTimeout(() => { void fs.promises.unlink(imgPath).catch(() => {}); }, 15 * 60_000);
+                if (typeof cleanup.unref === 'function') cleanup.unref();
+              }
+            }
+
+            // Support incoming documents (PDFs, code, images sent as files, etc.).
+            if (msg.document?.file_id) {
+              const docPath = await downloadTelegramFile(msg.document.file_id, msg.document.file_name || 'attachment');
+              if (String(msg.document.mime_type || '').startsWith('image/')) {
+                const dataUri = await fileToVisionDataUri(docPath);
+                if (dataUri) incomingImages.push(dataUri);
+              }
+              const note = `[User sent file saved at: ${docPath} (${msg.document.file_name ?? 'file'}, ${msg.document.mime_type ?? 'unknown'})]`;
+              text = text ? `${text}\n${note}` : `Please inspect this file.\n${note}`;
+              const cleanup = setTimeout(() => { void fs.promises.unlink(docPath).catch(() => {}); }, 15 * 60_000);
+              if (typeof cleanup.unref === 'function') cleanup.unref();
+            }
+
             if (!text) return;
             if (!cameFromVoice) console.log(`[${ts()}] 📩 [${from}]: ${text}`);
 
             const lower = text.toLowerCase().trim();
             const conversational = !lower.startsWith('/') && !isDirectShellText(lower);
-            const response = await handleCommand(chatId, text, from);
-            await sendMessage(chatId, response);
-            // Voice note alongside the text, per the audio-reply policy:
-            // voice-in always speaks back; 'auto' also speaks substantial
-            // conversational replies (task summaries), never command output.
+            const response = await handleCommand(chatId, text, from, incomingImages.length ? incomingImages : undefined);
+            const responseText = typeof response === 'string' ? response : response.text;
+
+            // Stop typing cleanly right before sending the final result so no
+            // late sendChatAction can race ahead and linger after the reply.
+            await stopTyping();
+            if (typeof response === 'string') {
+              await sendMessage(chatId, response);
+            } else {
+              await sendMenuCard(chatId, response);
+            }
+
             if (shouldSendAudio({
               mode: AUDIO_MODE, cameFromVoice, conversational,
-              length: response.length, minChars: AUDIO_MIN_CHARS,
+              length: responseText.length, minChars: AUDIO_MIN_CHARS,
             })) {
-              const spoken = stripForSpeech(response);
+              const spoken = stripForSpeech(responseText);
               if (spoken) {
-                let voiceSent = false;
-                let voiceError = '';
-                // Path 1: Groq playai-tts via curl — returns OGG natively (no
-                // ffmpeg step needed). This is the tested, reliable path.
-                const groqKey = getApiKey('GROQ_API_KEY', 'groq_api_key');
-                if (groqKey) {
-                  try {
-                    const ogg = await textToSpeech(spoken, groqKey);
-                    await sendVoiceMessage(TOKEN, chatId, ogg);
-                    voiceSent = true;
-                  } catch (e: any) {
-                    voiceError = e?.message || String(e);
-                    console.error(`[${ts()}] ⚠️ Groq TTS failed: ${voiceError}`);
+                const stopVoiceTyping = typing.start(chatId, 'record_voice');
+                try {
+                  let voiceSent = false;
+                  let voiceError = '';
+                  const groqKey = getApiKey('GROQ_API_KEY', 'groq_api_key');
+                  if (groqKey) {
+                    try {
+                      const ogg = await textToSpeech(spoken, groqKey);
+                      await stopVoiceTyping();
+                      await sendVoiceMessage(TOKEN, chatId, ogg);
+                      voiceSent = true;
+                    } catch (e: any) {
+                      voiceError = e?.message || String(e);
+                      console.error(`[${ts()}] ⚠️ Groq TTS failed: ${voiceError}`);
+                    }
                   }
-                }
-                // Path 2 (fallback): MiMo TTS → WAV → ffmpeg Opus.
-                if (!voiceSent) {
-                  try {
-                    const wav = await synthesizeSpeech(spoken);
-                    await sendVoice(chatId, wav);
-                    voiceSent = true;
-                  } catch (e: any) {
-                    voiceError = voiceError || (e?.message || String(e));
-                    console.error(`[${ts()}] ⚠️ MiMo TTS failed: ${voiceError}`);
+                  if (!voiceSent) {
+                    try {
+                      const wav = await synthesizeSpeech(spoken);
+                      await stopVoiceTyping();
+                      await sendVoice(chatId, wav);
+                      voiceSent = true;
+                    } catch (e: any) {
+                      voiceError = voiceError || (e?.message || String(e));
+                      console.error(`[${ts()}] ⚠️ MiMo TTS failed: ${voiceError}`);
+                    }
                   }
-                }
-                if (!voiceSent) {
-                  // Tell the user why there's no voice note instead of
-                  // silently swallowing the failure.
-                  console.error(`[${ts()}] ⚠️ Voice reply failed entirely: ${voiceError}`);
+                  if (!voiceSent) {
+                    console.error(`[${ts()}] ⚠️ Voice reply failed entirely: ${voiceError}`);
+                  }
+                } finally {
+                  await stopVoiceTyping();
                 }
               }
             }
             console.log(`[${ts()}] 📤 Replied to ${from}`);
           } catch (e: any) {
+            await stopTyping();
             console.error(`[${ts()}] ❌ Reply error: ${e.message}`);
             try { await sendMessage(chatId, `❌ Greška: ${e.message}`); } catch { /* give up */ }
           } finally {
-            // Handled (or definitively failed) — let the durable offset move
-            // past this update.
+            await stopTyping();
             inFlightUpdateIds.delete(inFlightId);
             persistWatermark();
           }
@@ -2109,10 +2682,8 @@ async function poll(): Promise<void> {
         await new Promise(r => setTimeout(r, 30000));
         consecutiveErrors = 0;
       } else if (isConflict) {
-        // 409 Conflict: another poll is active — wait 5s for it to settle
         await new Promise(r => setTimeout(r, 5000));
       } else {
-        // Backoff: 2s → 4s → 8s … capped at 30s
         const delay = Math.min(2000 * Math.pow(2, consecutiveErrors - 1), 30000);
         await new Promise(r => setTimeout(r, delay));
       }
