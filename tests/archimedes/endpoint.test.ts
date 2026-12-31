@@ -157,7 +157,7 @@ describe('resolveEndpoint', () => {
     const ep = resolveEndpoint({ ...baseConfig, modelName: 'lmstudio/granite' });
     expect(ep.backend).toBe('lmstudio');
     expect(ep.baseUrl).toBe('http://127.0.0.1:1234/v1');
-    expect(ep.apiKey).toBe('lm-studio');
+    expect(ep.apiKey).toBe('local');
     expect(ep.label).toBe('LM Studio');
   });
 

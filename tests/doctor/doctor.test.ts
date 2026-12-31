@@ -305,6 +305,7 @@ describe('Aura Doctor — broken install in temp dir', () => {
   });
 
   it('runDoctor on an empty dir reports multiple errors', async () => {
+    fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({ name: 'aura-code', version: '0.0.0' }));
     const report = await runDoctor({ projectRoot: tmp, offline: true });
     expect(report.summary.error).toBeGreaterThan(0);
     expect(report.findings.length).toBeGreaterThan(0);
@@ -327,6 +328,7 @@ describe('formatDoctorReport', () => {
   it('shows [fixable] tag on fixable findings and suggests --fix', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aura-fmt-'));
     try {
+      fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({ name: 'aura-code', version: '0.0.0' }));
       const report = await runDoctor({ projectRoot: tmp, offline: true });
       const out = strip(formatDoctorReport(report));
       // Missing dist is fixable

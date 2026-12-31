@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { describe, it } from 'vitest';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -8,18 +8,20 @@ import {
   hasLoginFor,
   resolveGoogleLogin,
   resetLoginCache,
-} from '../dist/providers/login-auth.js';
-import { createProvider } from '../dist/providers/factory.js';
+} from '../src/providers/login-auth.js';
+import { createProvider } from '../src/providers/factory.js';
 
 describe('Google OAuth login & Code Assist routing', () => {
   it('detects ~/.gemini/oauth_creds.json and routes google models to GoogleCodeAssistProvider when no API key is set', async () => {
     const prevHome = process.env.HOME;
+    const prevAuraHome = process.env.AURA_HOME;
     const prevGoogleKey = process.env.GOOGLE_API_KEY;
     const prevGeminiKey = process.env.GEMINI_API_KEY;
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aura-google-login-'));
 
     try {
       process.env.HOME = tmp;
+      process.env.AURA_HOME = path.join(tmp, '.aura');
       delete process.env.GOOGLE_API_KEY;
       delete process.env.GEMINI_API_KEY;
       resetLoginCache();
@@ -55,6 +57,8 @@ describe('Google OAuth login & Code Assist routing', () => {
       resetLoginCache();
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
+      if (prevAuraHome === undefined) delete process.env.AURA_HOME;
+      else process.env.AURA_HOME = prevAuraHome;
       if (prevGoogleKey !== undefined) process.env.GOOGLE_API_KEY = prevGoogleKey;
       if (prevGeminiKey !== undefined) process.env.GEMINI_API_KEY = prevGeminiKey;
       fs.rmSync(tmp, { recursive: true, force: true });

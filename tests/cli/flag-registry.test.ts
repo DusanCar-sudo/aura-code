@@ -73,7 +73,7 @@ describe('CLI flag registry', () => {
   });
 
   it('lists --offline and --fix in --help', () => {
-    const help = fs.readFileSync(path.join(ROOT, 'src', 'cli', 'index.ts'), 'utf8');
+    const help = fs.readFileSync(path.join(ROOT, 'src', 'cli', 'print-help.ts'), 'utf8');
     expect(help).toMatch(/--doctor --offline/);
     expect(help).toMatch(/--doctor --fix/);
   });
