@@ -39,7 +39,7 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^0.127.0",
     "@google/generative-ai": "^0.24.1",
-    "@vercel/connect": "^0.4.3",
+    "@vercel/connect": "^3.0.7",
     "chalk": "^4.1.2",
     "express": "^5.2.1",
     "gpt-tokenizer": "^3.4.0",
