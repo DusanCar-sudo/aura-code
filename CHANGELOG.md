@@ -1,3 +1,10 @@
+## [0.24.1] — 2027-01-02
+
+### Added
+
+- **Aura Free Router (`free/`) built-in provider** (`src/providers/provider-descriptors.ts`, `src/setup/provider-registry.ts`): first-class Model Factory and routing support for the local 100% free-only multi-backend fallback gateway (`http://127.0.0.1:8318/v1`, overrideable via `AURA_FREE_ROUTER_URL`) with virtual models `free/free-auto`, `free/free-smart`, `free/free-fast`, and `free/free-vision`.
+- **TokenHarbor (`tokenharbor/`) built-in provider**: OpenAI-compatible routing and provider registry presets for TokenHarbor's free-tier endpoints (`TOKENHARBOR_API_KEY`).
+
 ## [0.24.0] — 2026-12-31
 
 ### Added

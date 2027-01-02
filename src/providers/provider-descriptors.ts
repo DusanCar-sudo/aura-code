@@ -421,7 +421,23 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     baseUrl: 'https://api.cohere.com/v2', baseUrlEnv: ['COHERE_BASE_URL'],
   },
 
+  {
+    family: 'tokenharbor', displayName: 'TokenHarbor',
+    prefixes: ['tokenharbor/'],
+    apiKeyEnv: ['TOKENHARBOR_API_KEY'],
+    transport: 'openai-compatible',
+    baseUrl: 'https://api.tokenharbor.com/v1', baseUrlEnv: ['TOKENHARBOR_BASE_URL'],
+  },
+
   // ── Local backends: no vendor URL, no secret ──────────────────────────────
+  {
+    family: 'aura-free', displayName: 'Aura Free Router',
+    prefixes: ['free/'],
+    staticApiKey: 'aura-free-local',
+    transport: 'openai-compatible',
+    localBaseUrl: { env: 'AURA_FREE_ROUTER_URL', fallback: 'http://127.0.0.1:8318/v1' },
+    excludeFromReverseMap: true,
+  },
   {
     family: 'ollama', displayName: 'Ollama',
     prefixes: ['ollama/', 'ollama:'],

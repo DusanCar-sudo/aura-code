@@ -205,8 +205,13 @@ const REGISTRY: RegistryExpectation[] = [
   { prefix: 'cohere/', model: 'cohere/command-r-plus-08-2024', family: 'cohere',
     keyEnv: 'COHERE_API_KEY', baseUrl: 'https://api.cohere.com/v2',
     baseUrlEnv: 'COHERE_BASE_URL' },
+  { prefix: 'tokenharbor/', model: 'tokenharbor/deepseek/deepseek-r1:free', family: 'tokenharbor',
+    keyEnv: 'TOKENHARBOR_API_KEY', baseUrl: 'https://api.tokenharbor.com/v1',
+    baseUrlEnv: 'TOKENHARBOR_BASE_URL' },
 
   // ── Local backends: no key, no vendor URL ────────────────────────────────
+  { prefix: 'free/', model: 'free/free-auto', family: 'aura-free',
+    keyEnv: null, baseUrl: null, baseUrlEnv: 'AURA_FREE_ROUTER_URL' },
   { prefix: 'ollama/', model: 'ollama/qwen2.5-coder:7b', family: 'ollama',
     keyEnv: null, baseUrl: null, baseUrlEnv: 'OLLAMA_BASE_URL' },
   { prefix: 'lmstudio/', model: 'lmstudio/granite', family: 'lmstudio',

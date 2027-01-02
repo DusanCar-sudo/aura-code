@@ -512,6 +512,29 @@ export const PROVIDER_REGISTRY: ProviderEntry[] = [
     ],
   },
   {
+    name: 'Aura Free Router',
+    baseUrl: 'http://127.0.0.1:8318/v1',
+    envKey: null,
+    signupUrl: 'https://github.com/DusanCar-sudo/aura-code',
+    models: [
+      { id: 'free/free-auto', label: 'Free Auto (15-Backend Fallback)', speed: 'Balanced · 100% free', contextWindow: 128_000 },
+      { id: 'free/free-smart', label: 'Free Smart (Flagship Reasoning)', speed: 'Best free reasoning/code', contextWindow: 128_000 },
+      { id: 'free/free-fast', label: 'Free Fast (Ultra-Low Latency)', speed: 'Fastest free tier', contextWindow: 128_000 },
+      { id: 'free/free-vision', label: 'Free Vision (Multimodal)', speed: 'Image + text · free', contextWindow: 128_000 },
+    ],
+  },
+  {
+    name: 'TokenHarbor',
+    baseUrl: 'https://api.tokenharbor.com/v1',
+    envKey: 'TOKENHARBOR_API_KEY',
+    signupUrl: 'https://tokenharbor.com',
+    models: [
+      { id: 'tokenharbor/deepseek/deepseek-r1:free', label: 'DeepSeek R1 (Free)', speed: 'Reasoning · free', contextWindow: 128_000 },
+      { id: 'tokenharbor/meta-llama/llama-3.3-70b-instruct:free', label: 'Llama 3.3 70B (Free)', speed: 'General · free', contextWindow: 128_000 },
+      { id: 'tokenharbor/qwen/qwen-2.5-coder-32b-instruct:free', label: 'Qwen 2.5 Coder 32B (Free)', speed: 'Code · free', contextWindow: 32_768 },
+    ],
+  },
+  {
     name: 'Ollama (local, free)',
     baseUrl: 'http://localhost:11434/v1',
     envKey: null, // No API key needed
