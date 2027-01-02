@@ -42,7 +42,7 @@
     "@vercel/connect": "^0.4.3",
     "chalk": "^4.1.2",
     "express": "^5.2.1",
-    "gpt-tokenizer": "^3.4.0",
+    "gpt-tokenizer": "^4.1.2",
     "jsonrepair": "^3.15.0",
     "marked": "^18.0.5",
     "minimist": "^1.2.8",
