@@ -101,7 +101,7 @@ describe('PROVIDER_REGISTRY', () => {
 
   it('all cloud providers have envKey set', () => {
     const cloudProviders = PROVIDER_REGISTRY.filter(
-      p => p.name !== 'Ollama (local, free)' && p.name !== 'Custom endpoint' && !p.name.includes('(Subscription)'),
+      p => p.name !== 'Ollama (local, free)' && p.name !== 'Aura Free Router' && p.name !== 'Custom endpoint' && !p.name.includes('(Subscription)'),
     );
     for (const p of cloudProviders) {
       expect(p.envKey).toBeTruthy();
